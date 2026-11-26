@@ -1,0 +1,49 @@
+# TokenRidge with SQLite (the default).
+#
+# Start:   docker compose up -d --build
+# Open:    http://localhost:8085        (sign in as admin with ADMIN_PASSWORD from .env)
+# Stop:    docker compose down          (results stay in the "tokenridge-data" volume)
+#
+# For PostgreSQL instead of SQLite see docker-compose.postgres.yml.
+
+# Fixed project name, so containers and volumes keep their names if the folder is renamed.
+name: tokenridge
+
+services:
+  tokenridge:
+    build:
+      context: .
+      args:
+        # Versions of the benchmark engines. Change in .env and rebuild to update.
+        GUIDELLM_VERSION: ${GUIDELLM_VERSION:-0.8.1}
+        AIPERF_VERSION: ${AIPERF_VERSION:-0.14.0}
+    image: tokenridge:local
+    container_name: tokenridge
+    restart: unless-stopped
+    env_file: .env                       # passwords and optional settings
+    ports:
+      # Only reachable from this PC by default. Set BIND_ADDRESS=0.0.0.0 in .env
+      # to share it on the network (put HTTPS in front of it if you do).
+      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-8085}:8080"
+    volumes:
+      - tokenridge-data:/data            # SQLite database + session secret
+      - ./certs:/certs:ro                # extra CA certificates to trust
+    extra_hosts:
+      # Lets the container reach servers running on this PC as host.docker.internal
+      - "host.docker.internal:host-gateway"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Most memory and CPU the app may use; the benchmark engines start several worker processes.
+    # Change them in .env (APP_MEMORY_LIMIT, APP_CPUS); see "Hardware needs" in the guide.
+    mem_limit: ${APP_MEMORY_LIMIT:-4g}
+    cpus: ${APP_CPUS:-8}
+    networks:
+      - tokenridge
+
+volumes:
+  tokenridge-data:
+
+networks:
+  tokenridge:

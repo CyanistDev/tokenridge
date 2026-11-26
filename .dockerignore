@@ -1,0 +1,11 @@
+.git
+.env
+**/node_modules
+**/dist
+**/__pycache__
+backend/data
+backend/tests
+test-model
+certs
+*.md
+!THIRD_PARTY_NOTICES.md

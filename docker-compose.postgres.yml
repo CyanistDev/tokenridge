@@ -1,0 +1,38 @@
+# Adds PostgreSQL and points the app at it.
+#
+# Start:  docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d --build
+#
+# Any PostgreSQL works: without this file, just set DATABASE_URL in .env, for example
+#   DATABASE_URL=postgresql://user:password@db-host:5432/tokenridge
+
+services:
+  tokenridge:
+    environment:
+      DATABASE_URL: postgresql://tokenridge:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/tokenridge
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:17-alpine
+    container_name: tokenridge-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: tokenridge
+      POSTGRES_DB: tokenridge
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - tokenridge-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tokenridge -d tokenridge"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    networks:
+      - tokenridge          # internal only: no port is published
+
+volumes:
+  tokenridge-pgdata:

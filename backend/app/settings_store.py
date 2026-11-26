@@ -1,0 +1,55 @@
+"""Settings changed on the Settings page (as opposed to config.py: settings from .env), stored as JSON in the app_settings table.
+
+Each setting has a key and defaults. Reading merges what was saved over the defaults, so a
+setting added in a later version works without a database change.
+  suite_defaults - starting values of the "New suite" form
+  storage        - how long per-request details are kept
+  planned_tests  - what to do with planned tests that were due while the app was off
+(SSO has its own key and module: sso.py.)
+"""
+
+import copy
+
+from sqlalchemy.orm import Session
+
+from . import vllm_metrics
+from .db import AppSetting
+
+DEFAULTS: dict[str, dict] = {
+    "suite_defaults": {
+        "engine": "guidellm",
+        "max_tokens": 128,
+        "concurrency_levels": [1, 2, 4, 8],
+        "repetitions": 3,
+        "vllm": {
+            "enabled": False,
+            "interval_s": 1.0,
+            "metrics": list(vllm_metrics.DEFAULT_METRICS),
+        },  # off unless chosen
+        "unique_prompts": True,  # avoid prefix-cache hits (unique tag per request)
+        "tags_per_level": True,  # ... with different tags at each level and repetition
+        "random_order": True,  # prompts in a new random order at each level and repetition
+    },
+    "storage": {"keep_details_days": 0},  # 0 = keep forever
+    "planned_tests": {"missed": "wait", "wait_minutes": 5},
+    # "Pause after" in a run set: how long the set waits for Continue, then continue or cancel the rest.
+    "pauses": {"max_wait_minutes": 60, "when_over": "continue"},
+}
+
+
+def get_setting(db: Session, key: str) -> dict:
+    """Saved values over the defaults."""
+    row = db.get(AppSetting, key)
+    return {**copy.deepcopy(DEFAULTS[key]), **(row.value if row else {})}
+
+
+def save_setting(db: Session, key: str, values: dict) -> dict:
+    """Store new values (only keys that exist in the defaults) and return the full setting."""
+    clean = {k: v for k, v in values.items() if k in DEFAULTS[key]}
+    row = db.get(AppSetting, key)
+    if row:
+        row.value = {**row.value, **clean}
+    else:
+        db.add(AppSetting(key=key, value=clean))
+    db.commit()
+    return get_setting(db, key)

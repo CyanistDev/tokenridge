@@ -1,0 +1,16 @@
+# The web app. The benchmark engines (GuideLLM, AIPerf) are pinned in the Dockerfile.
+fastapi>=0.115,<1
+uvicorn[standard]>=0.34,<1
+sqlalchemy>=2.0.36,<3
+psycopg[binary]>=3.2,<4
+httpx>=0.28,<1
+prometheus-client>=0.21,<1
+reportlab>=4.2,<5
+itsdangerous>=2.2,<3     # signs the sign-in cookie (Starlette SessionMiddleware)
+pydantic>=2.10,<3
+cryptography>=44
+pillow>=13              # images in PDFs (reportlab); 13+ fixes known security issues
+certifi
+authlib>=1.6,<2          # OpenID Connect (SSO) sign-in
+croniter>=6,<7           # cron expressions of repeating planned tests
+alembic>=1.18,<2         # database migrations (backend/app/migrations)

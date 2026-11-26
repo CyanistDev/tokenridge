@@ -1,0 +1,931 @@
+"""Benchmark engines: the tools that generate load and measure it.
+
+  guidellm - GuideLLM, the vLLM project's benchmark tool
+  aiperf   - NVIDIA AIPerf (successor of GenAI-Perf)
+
+The external tools are used as they ship: the app starts their command line once
+per stage (one repetition at one concurrency level), waits, and reads the report
+file they write. Each adapter below then copies the tool's own numbers into ONE
+common format, so the rest of the app (storage, charts, PDF, CSV) never needs to
+know which engine produced a run.
+
+Common stage metrics (flat dict):
+  requests, ok, errors, error_rate, duration_s,
+  requests_per_s, output_tokens_per_s, total_tokens_per_s, prompt_tokens, completion_tokens,
+  <name>_mean/_min/_p50/_p90/_p95/_p99/_max for name in
+      ttft_ms, latency_ms, itl_ms, req_tokens_per_s
+Common request row: see EMPTY_ROW below (same keys).
+
+A `config: dict` below is a suite config as a run stores it; its fields and defaults are
+described once, typed, in api.SuiteConfig.
+"""
+
+import asyncio
+import hashlib
+import json
+import random
+import os
+import shlex
+import shutil
+import tempfile
+from importlib import metadata
+from pathlib import Path
+
+import certifi
+
+from . import stats
+
+ENGINE_LABELS = {"guidellm": "GuideLLM", "aiperf": "NVIDIA AIPerf"}
+# Runs made by older versions may have used the app's own generator, which was removed.
+RETIRED_LABELS = {"builtin": "Built-in (retired)"}
+STAT_NAMES = ("mean", "min", "p50", "p90", "p95", "p99", "max")
+# Rows written to the prompt file when a stage runs for a fixed time instead of a fixed count.
+DURATION_MODE_ROWS = 20000
+# Tagged prompts in "fixed time" mode: enough rows for the suite's requests per stream per second
+# (tags_per_stream_second, default 2) at the highest level, at least TAGGED_DURATION_MIN_ROWS, at
+# most TAGGED_MAX_ROWS (and about 200 MB of text).
+TAGGED_DURATION_MIN_ROWS = 5000
+TAGGED_MAX_ROWS = 200_000
+TAGGED_MAX_CHARS = 200_000_000
+TAG_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
+# Show command shows this instead of real tags: the real ones are new for every repetition and
+# are never saved.
+TAG_PLACEHOLDER = "xxxxxx"
+# Show command shows at most this many lines of a prompt file.
+PREVIEW_LINES = 50
+# Show command never shows (or lets you copy) a huge text: a long line is cut after
+# PREVIEW_LINE_CHARS characters and the preview stops after PREVIEW_CHARS. Download has it all.
+PREVIEW_LINE_CHARS = 1_000
+PREVIEW_CHARS = 20_000
+EMPTY_ROW = {
+    "ok": False,
+    "status_code": None,
+    "error": "",
+    "offset_s": 0.0,
+    "ttft_ms": None,
+    "latency_ms": None,
+    "itl_ms": None,
+    "tokens_per_s": None,
+    "prompt_tokens": None,
+    "completion_tokens": None,
+}
+
+
+# ------------------------------------------------------------------ engine versions and connection
+
+
+def engine_version(engine: str) -> str:
+    try:
+        return metadata.version(engine)
+    except metadata.PackageNotFoundError:
+        return "not installed"
+
+
+def split_base_url(base_url: str) -> tuple[str, str]:
+    """'http://host:8000/v1' -> ('http://host:8000', '/v1'). Both tools want the server root."""
+    base_url = base_url.rstrip("/")
+    if base_url.endswith("/v1"):
+        return base_url[:-3], "/v1"
+    return base_url, ""
+
+
+def write_ca_bundle(folder: Path, extra_pems: list[str], certs_dir: Path) -> str:
+    """Public CAs + the app's trusted CAs in one file, handed to the tools as SSL_CERT_FILE."""
+    parts = [Path(certifi.where()).read_text()]
+    if certs_dir.is_dir():
+        parts += [f.read_text() for f in sorted(certs_dir.iterdir()) if f.suffix.lower() in (".pem", ".crt", ".cer")]
+    parts += extra_pems
+    bundle = folder / "ca-bundle.pem"
+    bundle.write_text("\n".join(parts))
+    return str(bundle)
+
+
+# ------------------------------------------------------------------ tags and requests per level
+
+
+def make_tag(rng: random.Random) -> str:
+    """6 random letters and digits, e.g. "k3f9a2"."""
+    return "".join(rng.choices(TAG_ALPHABET, k=6))
+
+
+def tag_prompt(tag: str, prompt: str) -> str:
+    """The tag goes first in the user's message (after any system prompt), then a line break."""
+    return f"[{tag}]\n{prompt}"
+
+
+def requests_for_level(config: dict, concurrency: int) -> int:
+    """ "A fixed number of requests" at one level: the typed number (Custom), or the concurrency
+    multiplier: factor x this level, at least the suite's Min (default: the number of prompts,
+    so every prompt is sent), at most 100,000.
+    Example: x2 with Min 100 -> level 2 sends 100 (4 raised to 100), level 500 sends 1,000."""
+    factor = config.get("requests_factor")
+    if factor is None:
+        return config["requests_per_level"]
+    minimum = config.get("requests_min") or len(config["prompts"])
+    return min(100_000, max(minimum, round(factor * concurrency), 1))
+
+
+# ---- "KV cache filling" load type
+#
+# Each "level" of this type is a count of unique prompts (e.g. 10, 20, 50, 100, 1000), not a
+# concurrency. The selected prompts are repeated (going round the list) until there are that many,
+# each gets its own tag, and the same tagged file is sent once per repetition. Repetition 1 fills
+# the prefix cache (cold); later repetitions show whether the cache still held them (warm).
+
+KV_CACHE = "kv_cache"
+
+
+def is_cache_test(config: dict) -> bool:
+    """True for a suite with Load type "KV cache filling"."""
+    return config.get("load_type") == KV_CACHE
+
+
+def stage_levels(config: dict) -> list[int]:
+    """The levels a run goes through: unique prompt counts (KV cache filling) or concurrencies."""
+    return list(config["cache_counts"]) if is_cache_test(config) else list(config["concurrency_levels"])
+
+
+def stage_plan(config: dict) -> list[tuple[int, int]]:
+    """(repetition, level) of every stage, in run order.
+    Concurrency: repetition 1 over all levels, then repetition 2 ...
+    KV cache filling: one count with all its repetitions, then the next count, so a big count
+    never pushes a small one out of the cache before it is measured again."""
+    reps = range(1, config["repetitions"] + 1)
+    if is_cache_test(config):
+        return [(rep, count) for count in config["cache_counts"] for rep in reps]
+    return [(rep, level) for rep in reps for level in config["concurrency_levels"]]
+
+
+def stage_concurrency(config: dict, level: int) -> int:
+    """Concurrent requests of a stage: the level itself, or the one fixed concurrency of a cache test."""
+    return config.get("cache_concurrency", 1) if is_cache_test(config) else level
+
+
+def cache_stage_config(config: dict, count: int) -> dict:
+    """The settings one count of a cache test runs with: the prompts repeated up to `count`,
+    each prompt once, always tagged."""
+    prompts = config["prompts"]
+    repeated = [prompts[i % len(prompts)] for i in range(count)]
+    if sum(len(p) for p in repeated) > TAGGED_MAX_CHARS:
+        raise ValueError(
+            f"{count:,} unique prompts are too long together (over {TAGGED_MAX_CHARS:,} characters); "
+            "use a smaller count or shorter prompts"
+        )
+    return {
+        **config,
+        "prompts": repeated,
+        "load_mode": "prompts",
+        "unique_prompts": True,
+        "tags_per_level": False,
+        "concurrency_levels": [stage_concurrency(config, count)],
+    }
+
+
+# ---- Tags and order of one stage, made from a seed
+#
+# A run draws one random seed when it starts (kept in memory, never saved). The tags and the
+# prompt order of every stage are made from that seed, the repetition and the level:
+# - tags: one list per repetition, or per level and repetition when "Each level and repetition
+#   has different tags" is on (so the levels of a repetition share their tags when it is off);
+# - order ("Randomized prompt order"): a new order for every level of every repetition.
+# Show command's Download uses the same functions with a seed made from the suite settings, so
+# the same settings, level and repetition always give the same file ("random but deterministic").
+
+
+def tag_seed(config: dict, seed: int, repetition: int, concurrency: int | None) -> str:
+    """Seed of the tags of one stage (the same for all levels of a repetition unless tags_per_level).
+    KV cache filling: one list per count, the same for all its repetitions (concurrency = the count)."""
+    if is_cache_test(config):
+        return f"{seed}:tags:count:{concurrency}"
+    return f"{seed}:tags:{repetition}" + (f":{concurrency}" if config.get("tags_per_level") else "")
+
+
+def order_seed(seed: int, repetition: int, concurrency: int | None) -> str:
+    """Seed of the prompt order of one stage (new for every level and repetition)."""
+    return f"{seed}:order:{repetition}:{concurrency}"
+
+
+def download_seed(config: dict) -> int:
+    """Seed for Show command's Download: made from the suite settings, so the file is random but the
+    same every time for the same settings, level and repetition."""
+    digest = hashlib.sha256(json.dumps(config, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+    return int(digest[:15], 16)
+
+
+def tagged_row_count(config: dict) -> int:
+    """How many tagged prompts one stage needs, so no request repeats another inside a stage."""
+    prompts = config["prompts"]
+    if config["load_mode"] == "prompts":
+        return len(prompts)
+    if config["load_mode"] == "requests":
+        return requests_for_level(config, max(config["concurrency_levels"]))  # the biggest level
+    average = max(1, sum(len(p) for p in prompts) // len(prompts))
+    if config["load_mode"] == "per_stream":
+        # Each prompt x concurrency: enough for the highest level; lower levels use the first rows.
+        wanted = len(prompts) * max(config["concurrency_levels"])
+        return max(len(prompts), min(wanted, TAGGED_MAX_ROWS, TAGGED_MAX_CHARS // average))
+    per_second = config.get("tags_per_stream_second", 2.0)
+    wanted = max(
+        TAGGED_DURATION_MIN_ROWS, round(per_second * max(config["concurrency_levels"]) * config["duration_seconds"])
+    )
+    return max(len(prompts), min(wanted, TAGGED_MAX_ROWS, TAGGED_MAX_CHARS // average))
+
+
+def tagged_prompts(config: dict, rng: random.Random | None = None) -> list[str] | None:
+    """A tagged prompt list for one repetition: made when the repetition starts and used for
+    all its levels; the next repetition gets new tags. Kept in memory only, never saved.
+    Prompts in list order (going round the list), each with its own random tag. None when the
+    suite's "Avoid prefix-cache hits" switch is off: then the prompt files stay as they were."""
+    if not config.get("unique_prompts"):
+        return None
+    rng = rng or random.Random()
+    prompts, tags = config["prompts"], set()
+    rows = []
+    for i in range(tagged_row_count(config)):
+        tag = make_tag(rng)
+        while tag in tags:  # 2 billion possible tags, but make sure
+            tag = make_tag(rng)
+        tags.add(tag)
+        rows.append(tag_prompt(tag, prompts[i % len(prompts)]))
+    return rows
+
+
+def stage_order(total: int, block: int, rng: random.Random) -> list[int]:
+    """Row order of one stage with "Randomized prompt order for each level and repetition".
+
+    The rows go round the prompt list, so every `block` rows (one per prompt) hold each prompt once.
+    Each block is shuffled on its own: the order is random, but the first rows of the file still
+    hold every prompt equally often (a lower level that uses only the first rows stays fair).
+    Example with 3 prompts and 6 rows: [2, 0, 1, 4, 5, 3]."""
+    order = []
+    for start in range(0, total, block):
+        part = list(range(start, min(start + block, total)))
+        rng.shuffle(part)
+        order += part
+    return order
+
+
+def duration_end(config: dict) -> str:
+    """Fixed time, when the time is up: "finish" or "cancel". GuideLLM can only cancel."""
+    return "cancel" if config["engine"] == "guidellm" else config.get("duration_end", "finish")
+
+
+def stage_request_count(config: dict, concurrency: int) -> int:
+    """Requests per stage: one per prompt ("prompts"), every prompt once per concurrent
+    request ("per_stream": prompts x concurrency) or the suite's fixed number."""
+    if config["load_mode"] == "prompts":
+        return len(config["prompts"])
+    if config["load_mode"] == "per_stream":
+        return len(config["prompts"]) * concurrency
+    return requests_for_level(config, concurrency)
+
+
+def stage_prompt_rows(config: dict, concurrency: int) -> int:
+    """Rows of GuideLLM's prompt file without tags (it stops at the end of the file)."""
+    if config["load_mode"] == "duration":
+        return DURATION_MODE_ROWS
+    return stage_request_count(config, concurrency)
+
+
+# ------------------------------------------------------------------ prompt files
+
+
+def guidellm_row(config: dict, text: str) -> str:
+    """One line of GuideLLM's prompts.jsonl."""
+    row = {"prompt": text}
+    if config["system_prompt"] and config["api_mode"] == "chat":
+        row["system_prompt"] = config["system_prompt"]  # stays first, so it can still be cached
+    return json.dumps(row)
+
+
+def prompt_file_lines(
+    engine: str,
+    config: dict,
+    concurrency: int,
+    tagged: list[str] | None = None,
+    limit: int | None = None,
+    rng: random.Random | None = None,
+) -> tuple[list[str], int]:
+    """The lines of prompts.jsonl for one stage, and how many there are in total.
+
+    tagged = the real tagged prompts while a run is going. Without them (Show command and its
+    Download, which makes them for one stage) tagged prompts get [xxxxxx]: the real tags are never saved.
+    limit = build only the first lines (Show command), the total is still the full count.
+    rng = shuffle the order (a running stage with "Randomized prompt order"); Show command keeps
+    the list order, because every stage gets a new random order."""
+    prompts = config["prompts"]
+    if tagged is not None:
+        total, text_at = len(tagged), tagged.__getitem__
+    elif config.get("unique_prompts"):
+        total = tagged_row_count(config)
+        text_at = lambda i: tag_prompt(TAG_PLACEHOLDER, prompts[i % len(prompts)])
+    elif engine == "guidellm":
+        total = stage_prompt_rows(config, concurrency)  # repeated until one row per request
+        text_at = lambda i: prompts[i % len(prompts)]
+    else:
+        total, text_at = len(prompts), prompts.__getitem__  # AIPerf repeats the file by itself
+    if rng is not None and config.get("random_order"):
+        order = stage_order(total, len(prompts), rng)
+        text_in_order = text_at
+        text_at = lambda i: text_in_order(order[i])
+    count = total if limit is None else min(limit, total)
+    if engine == "guidellm":
+        return [guidellm_row(config, text_at(i)) for i in range(count)], total
+    return [json.dumps({"text": text_at(i)}) for i in range(count)], total
+
+
+def stage_file(engine: str, config: dict, concurrency: int, repetition: int) -> str:
+    """The prompts.jsonl of one stage (level and repetition) for Show command's Download: real
+    tags and the random order, made in memory when the button is clicked and never saved. The
+    seed comes from the settings, so the same choice always gives the same file."""
+    ctx = StageContext(config, "", "", "", True, "", lambda: False, seed=download_seed(config))
+    ctx.set_stage(repetition, concurrency)
+    lines, _ = ctx.stage_lines(engine, stage_concurrency(config, concurrency))
+    return "".join(line + "\n" for line in lines)
+
+
+def file_preview(lines: list[str], total: int | None = None) -> str:
+    """A prompt file for Show command: the first lines (at most PREVIEW_LINES and PREVIEW_CHARS
+    characters, long lines cut) and how many there are. It is for reading only: the whole file
+    comes from Download."""
+    total = len(lines) if total is None else total
+    shown, count = "", 0
+    for line in lines[:PREVIEW_LINES]:
+        if len(shown) >= PREVIEW_CHARS:
+            break
+        if len(line) > PREVIEW_LINE_CHARS:
+            line = line[:PREVIEW_LINE_CHARS] + f" ... ({len(line) - PREVIEW_LINE_CHARS:,} more characters)"
+        shown += line + "\n"
+        count += 1
+    if total > count:
+        shown += f"... {total - count:,} more lines ({total:,} in total). Download has the whole file.\n"
+    return shown
+
+
+def order_note(config: dict, shown_real: bool = False) -> str:
+    """Note for a suite with "Randomized prompt order" on (empty when it is off). shown_real = Show
+    command, whose preview has the stage's real order; a run's saved Reproduce is in list order."""
+    if not config.get("random_order"):
+        return ""
+    if shown_real:
+        return "The app shuffles the prompt order at every level and repetition; the preview and Download show this level and repetition in its order. "
+    return "The app shuffles the prompt order at every level and repetition; the preview here is in list order, Download gives one stage in its order. "
+
+
+def tagged_note(config: dict, shown_real: bool = False) -> str:
+    """Note for a suite with "Avoid prefix-cache hits" on. shown_real = Show command, whose preview has
+    the real tags of the chosen stage (never saved); a run's saved Reproduce shows [xxxxxx]."""
+    when = (
+        "every count of unique prompts gets new tags, the same for all its repetitions"
+        if is_cache_test(config)
+        else "every level and repetition gets new tags"
+        if config.get("tags_per_level")
+        else "every repetition gets new tags, used for all its levels"
+    )
+    shown = (
+        "the preview and Download show the tags of this level and repetition"
+        if shown_real
+        else f"[{TAG_PLACEHOLDER}] here"
+    )
+    return (
+        f"prompts.jsonl: {tagged_row_count(config):,} prompts. The app puts a random tag before each one "
+        f"({shown}); {when}. The tags are not saved."
+    )
+
+
+def remove_leftover_prompt_files() -> int:
+    """At start-up: delete prompt copies an older version or a crash left behind (stage folders,
+    GuideLLM's dataset cache in the home folder, AIPerf's temporary files). Returns how many."""
+    temp = Path(tempfile.gettempdir())
+    leftovers = [
+        p for pattern in ("run-*", "guidellm-*", "aiperf-*", "preview-*", "aiperf_mmap_*") for p in temp.glob(pattern)
+    ]
+    leftovers.append(Path(os.environ.get("HOME", "/tmp")) / ".cache" / "huggingface" / "datasets")
+    removed = 0
+    for path in leftovers:
+        if path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
+            removed += 1
+    return removed
+
+
+def write_prompt_file(ctx: "StageContext", engine: str, concurrency: int, folder: Path) -> int:
+    """Write this stage's prompts.jsonl (tags and order made for the stage) and return its line count.
+    Show command (dry run) writes nothing: it only needs the count, and a big file would be slow."""
+    if ctx.dry_run:
+        return prompt_file_lines(engine, ctx.config, concurrency, limit=0)[1]
+    lines, total = ctx.stage_lines(engine, concurrency)
+    with open(folder / "prompts.jsonl", "w", encoding="utf-8") as file:
+        file.write("".join(line + "\n" for line in lines))
+    return total
+
+
+# ------------------------------------------------------------------ running a stage
+
+
+class StageContext:
+    """Everything an engine needs to run one stage."""
+
+    def __init__(
+        self,
+        config: dict,
+        model: str,
+        base_url: str,
+        api_key: str,
+        tls_verify: bool,
+        ca_bundle: str,
+        is_cancelled,
+        seed: int | None = None,
+    ):
+        self.base_config = config  # the suite settings as saved
+        self.config = config  # the settings of the current stage (a cache test: per count)
+        self.model = model
+        self.base_url = base_url
+        self.api_key = api_key
+        self.tls_verify = tls_verify
+        self.ca_bundle = ca_bundle
+        self.is_cancelled = is_cancelled  # function: has the user cancelled the run?
+        self.reproduce = None  # filled by the first stage, shown on the run page
+        self.dry_run = False  # True = only build the command (suite window preview)
+        # The run's seed: random for a run, from the settings for a Download. Memory only.
+        self.seed = random.randrange(1 << 62) if seed is None else seed
+        self.repetition, self.concurrency = 1, None
+        self._tag_seed = None
+        self.tagged = None  # "Avoid prefix-cache hits": tagged prompts of this stage
+        self.set_stage(1, None)
+
+    def set_stage(self, repetition: int, concurrency: int | None):
+        """Before each stage: make its tags (only when they change, see tag_seed)."""
+        self.repetition, self.concurrency = repetition, concurrency
+        if is_cache_test(self.base_config):
+            # concurrency = the count of unique prompts; the stage runs with its own prompt list.
+            self.config = cache_stage_config(self.base_config, concurrency or self.base_config["cache_counts"][0])
+        key = tag_seed(self.config, self.seed, repetition, concurrency)
+        if key != self._tag_seed:
+            self._tag_seed = key
+            self.tagged = tagged_prompts(self.config, random.Random(key))
+
+    def order_rng(self) -> random.Random | None:
+        """The random order of this stage's prompt file, or None (list order) when the suite's
+        "Randomized prompt order" is off or only the command is being built (Show command)."""
+        if not self.config.get("random_order") or self.dry_run:
+            return None
+        return random.Random(order_seed(self.seed, self.repetition, self.concurrency))
+
+    def preview_file(self, engine: str, concurrency: int) -> str:
+        """The first lines of prompts.jsonl for the command shown next to it.
+        Show command (dry run, never saved): this stage's real tags and order, the
+        same as its Download. A running stage (its Reproduce is saved with the run): [xxxxxx] in place
+        of the tags and list order, so no tagged or shuffled copy is ever stored."""
+        if self.dry_run:
+            rng = (
+                random.Random(order_seed(self.seed, self.repetition, self.concurrency))
+                if self.config.get("random_order")
+                else None
+            )
+            return file_preview(
+                *prompt_file_lines(engine, self.config, concurrency, self.tagged, limit=PREVIEW_LINES, rng=rng)
+            )
+        return file_preview(*prompt_file_lines(engine, self.config, concurrency, limit=PREVIEW_LINES))
+
+    def stage_lines(self, engine: str, concurrency: int) -> tuple[list[str], int]:
+        """The prompt file of this stage, as the engine gets it: tags and order made for this stage."""
+        return prompt_file_lines(engine, self.config, concurrency, self.tagged, rng=self.order_rng())
+
+    def record_reproduce(
+        self,
+        engine: str,
+        command: list[str],
+        folder: Path,
+        concurrency: int,
+        files: dict[str, str],
+        env: dict[str, str],
+        note: str = "",
+    ):
+        """Remember how the first stage was started, so anyone can repeat it by hand.
+
+        Paths are made relative and the API key is replaced by a placeholder.
+        """
+        if self.reproduce is not None:
+            return
+
+        def clean(text: str) -> str:
+            text = text.replace(str(folder) + "/", "").replace(str(folder), ".")
+            return text.replace(self.api_key, "YOUR_API_KEY") if self.api_key else text
+
+        self.reproduce = {
+            "concurrency": concurrency,
+            "level": self.concurrency or concurrency,  # a cache test: the count of unique prompts
+            "install": f"pip install {engine}=={engine_version(engine)}",
+            "command": clean(" ".join([f"{k}={v}" for k, v in env.items()] + [shlex.quote(c) for c in command])),
+            "files": {name: clean(content) for name, content in files.items()},
+            "note": (
+                (
+                    f"Command for one stage: {self.concurrency:,} unique prompts at concurrency {concurrency}. "
+                    f"The app runs it once per count and repetition, with the prompt file of that count. {note}"
+                )
+                if is_cache_test(self.config)
+                else (
+                    f"Command for one stage at concurrency {concurrency}. The app runs it once per "
+                    f"concurrency level and repetition, changing only the concurrency. {note}"
+                )
+            ).strip(),
+        }
+
+    @property
+    def request_body_extras(self) -> dict:
+        """Sampling settings merged into every request, for all engines."""
+        return {"temperature": self.config["temperature"], **self.config["extra_body"]}
+
+    def request_count(self, concurrency: int) -> int:
+        """Requests per stage (see stage_request_count)."""
+        return stage_request_count(self.config, concurrency)
+
+    def prompt_rows(self, concurrency: int) -> int:
+        return stage_prompt_rows(self.config, concurrency)
+
+
+async def run_tool(command: list[str], env: dict, folder: Path, ctx: StageContext) -> None:
+    """Start an external tool, wait for it, and stop it when the run is cancelled."""
+    log_path = folder / "tool.log"
+    # The tools keep copies of the prompt file: GuideLLM in its dataset cache, AIPerf in temporary
+    # files. Both go into the stage folder, which is deleted when the stage ends, so no tagged or
+    # shuffled prompts stay on disk. The tokenizer download cache stays shared (no prompts in it).
+    scratch = folder / "tool-temp"
+    scratch.mkdir(exist_ok=True)
+    keep_out = {
+        "HF_DATASETS_CACHE": str(scratch / "datasets"),
+        "TMPDIR": str(scratch),
+        "TIKTOKEN_CACHE_DIR": os.environ.get(
+            "TIKTOKEN_CACHE_DIR", os.path.join(tempfile.gettempdir(), "data-gym-cache")
+        ),
+    }
+    with open(log_path, "wb") as log:
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdout=log,
+            stderr=asyncio.subprocess.STDOUT,
+            cwd=folder,
+            env={**os.environ, **env, **keep_out, "HOME": os.environ.get("HOME", "/tmp"), "NO_COLOR": "1"},
+        )
+        waiter = asyncio.create_task(process.wait())
+        try:
+            while not waiter.done():
+                if ctx.is_cancelled():
+                    process.terminate()
+                await asyncio.wait([waiter], timeout=0.5)
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+    if process.returncode != 0 and not ctx.is_cancelled():
+        tail = log_path.read_text(errors="replace")[-1500:]
+        raise RuntimeError(f"{command[0]} exited with code {process.returncode}: {tail}")
+
+
+def finish_metrics(metrics: dict, rows: list[dict]) -> dict:
+    """Parts that are the same for every engine."""
+    metrics["error_rate"] = metrics["errors"] / metrics["requests"] if metrics["requests"] else 0.0
+    # Speed of one stream after its first token. Neither tool reports it in the same way,
+    # so it is derived for all engines from the per-request time between tokens.
+    if not any(key.startswith("req_tokens_per_s") for key in metrics):
+        metrics.update(stats.describe([r["tokens_per_s"] for r in rows if r["ok"]], "req_tokens_per_s"))
+    return metrics
+
+
+# ------------------------------------------------------------------ GuideLLM
+
+
+async def run_guidellm(ctx: StageContext, concurrency: int, folder: Path) -> tuple[dict, list[dict]]:
+    config = ctx.config
+    options = config["guidellm"]
+    root, version_path = split_base_url(ctx.base_url)
+    api_path = "/v1/chat/completions" if config["api_mode"] == "chat" else "/v1/completions"
+
+    # 1. Prompts as a JSON-lines file. GuideLLM stops when the file ends, so the
+    #    prompts are repeated until there is one row per request. With "Avoid prefix-cache
+    #    hits" the rows are the tagged prompts of the current repetition.
+    #    With "Randomized prompt order" every stage (level and repetition) gets a new order.
+    #    The file is only written for a real stage, in the stage's memory-only folder.
+    total = write_prompt_file(ctx, "guidellm", concurrency, folder)
+
+    # 2. Scenario file (kept in a file so the API key is not on the command line).
+    backend = {
+        "kind": "openai_http",
+        "target": root,
+        "model": ctx.model,
+        "request_format": api_path,
+        "verify": ctx.tls_verify,
+        "timeout": config["request_timeout_s"],
+        "http2": options["http2"],
+        "max_tokens": config["max_tokens"],
+        "extras": {"body": ctx.request_body_extras},
+    }
+    if not version_path:  # server without a /v1 prefix
+        backend["api_routes"] = {api_path: api_path[len("/v1") :]}
+    if ctx.api_key:
+        backend["api_key"] = ctx.api_key
+    profile = {"kind": "concurrent", "streams": concurrency}
+    if options["warmup_fraction"] > 0:
+        profile["warmup"] = options["warmup_fraction"]
+    if options["cooldown_fraction"] > 0:
+        profile["cooldown"] = options["cooldown_fraction"]
+    if config["load_mode"] == "duration":
+        constraint = {"kind": "max_duration", "seconds": config["duration_seconds"]}
+    else:
+        constraint = {"kind": "max_requests", "count": ctx.request_count(concurrency)}
+    scenario = {
+        "spec": {
+            "backend": backend,
+            "profile": profile,
+            "data": [{"kind": "json_file", "path": str(folder / "prompts.jsonl")}],
+            "constraints": [constraint],
+        }
+    }
+    scenario_path = folder / "scenario.json"
+    scenario_path.write_text(json.dumps(scenario))
+    scenario_path.chmod(0o600)
+
+    # 3. Run it.
+    report_path = folder / "report.json"
+    command = [
+        "guidellm",
+        "run",
+        "--config",
+        str(scenario_path),
+        "--output",
+        f"kind=json,path={report_path}",
+        "--disable-console-interactive",
+    ]
+    # The first PREVIEW_LINES lines (StageContext.preview_file: real tags in Show command only).
+    sample = ctx.preview_file("guidellm", concurrency)
+    file_note = (
+        tagged_note(config, ctx.dry_run)
+        if ctx.tagged
+        else f"prompts.jsonl: {total:,} lines (GuideLLM stops at the end of the file)."
+    )
+    ctx.record_reproduce(
+        "guidellm",
+        command,
+        folder,
+        concurrency,
+        {"scenario.json": json.dumps(scenario, indent=2), "prompts.jsonl": sample},
+        {},
+        file_note + " " + order_note(config, ctx.dry_run) + "Concurrency is profile.streams in scenario.json.",
+    )
+    if ctx.dry_run:
+        return {}, []
+    await run_tool(command, {"SSL_CERT_FILE": ctx.ca_bundle}, folder, ctx)
+    if ctx.is_cancelled():
+        return {}, []
+
+    # 4. Copy GuideLLM's numbers into the common format.
+    benchmark = json.loads(report_path.read_text())["benchmarks"][0]
+    m = benchmark["metrics"]
+    totals = m["request_totals"]
+    # Fixed time: GuideLLM cancels the requests still running when the time is up and calls
+    # them "incomplete". They were cut, not failed: left out of the results, only counted.
+    cut_at_end = config["load_mode"] == "duration"
+    cut = totals["incomplete"] if cut_at_end else 0
+    metrics = {
+        "requests": totals["total"] - cut,
+        "ok": totals["successful"],
+        "errors": totals["errored"] + totals["incomplete"] - cut,
+        "cancelled_at_end": cut,
+        "duration_s": benchmark["duration"],
+        "requests_per_s": m["requests_per_second"]["successful"]["mean"],
+        "output_tokens_per_s": m["output_tokens_per_second"]["successful"]["mean"],
+        "total_tokens_per_s": m["tokens_per_second"]["successful"]["mean"],
+        "prompt_tokens": m["prompt_token_count"]["successful"]["total_sum"],
+        "completion_tokens": m["output_token_count"]["successful"]["total_sum"],
+    }
+    for name, source, scale in (
+        ("ttft_ms", "time_to_first_token_ms", 1),
+        ("latency_ms", "request_latency", 1000),  # seconds -> ms
+        ("itl_ms", "inter_token_latency_ms", 1),
+    ):
+        dist = m[source]["successful"]
+        if dist["count"]:
+            values = {
+                "mean": dist["mean"],
+                "min": dist["min"],
+                "max": dist["max"],
+                **{p: dist["percentiles"][p] for p in ("p50", "p90", "p95", "p99")},
+            }
+            metrics.update({f"{name}_{stat}": values[stat] * scale for stat in STAT_NAMES})
+
+    rows = []
+    for status in ("successful", "errored") if cut_at_end else ("successful", "errored", "incomplete"):
+        for r in benchmark["requests"].get(status) or []:
+            itl = r.get("inter_token_latency_ms")
+            rows.append(
+                {
+                    **EMPTY_ROW,
+                    "ok": status == "successful",
+                    "error": "" if status == "successful" else str(r.get("error") or status)[:500],
+                    "offset_s": max(
+                        0.0, (r.get("request_start_time") or benchmark["start_time"]) - benchmark["start_time"]
+                    ),
+                    "ttft_ms": r.get("time_to_first_token_ms"),
+                    "latency_ms": r["request_latency"] * 1000 if r.get("request_latency") else None,
+                    "itl_ms": itl,
+                    "tokens_per_s": 1000 / itl if itl else None,
+                    "prompt_tokens": r.get("prompt_tokens"),
+                    "completion_tokens": r.get("output_tokens"),
+                }
+            )
+    return finish_metrics(metrics, rows), rows
+
+
+# ------------------------------------------------------------------ AIPerf
+
+
+def _value(metric):
+    """AIPerf record metrics are either a plain number or {"value": ..., "unit": ...}."""
+    return metric.get("value") if isinstance(metric, dict) else metric
+
+
+async def run_aiperf(ctx: StageContext, concurrency: int, folder: Path) -> tuple[dict, list[dict]]:
+    config = ctx.config
+    options = config["aiperf"]
+    root, version_path = split_base_url(ctx.base_url)
+    chat = config["api_mode"] == "chat"
+
+    # 1. Prompts as a JSON-lines file (AIPerf repeats them by itself). With "Avoid prefix-cache
+    #    hits" the file holds the tagged prompts of the current repetition.
+    #    With "Randomized prompt order" every stage (level and repetition) gets a new order.
+    #    The file is only written for a real stage, in the stage's memory-only folder.
+    write_prompt_file(ctx, "aiperf", concurrency, folder)
+
+    # 2. Command line.
+    artifacts = folder / "artifacts"
+    command = [
+        "aiperf",
+        "profile",
+        "--model",
+        ctx.model,
+        "--url",
+        root,
+        "--endpoint-type",
+        "chat" if chat else "completions",
+        "--streaming",
+        "--concurrency",
+        str(concurrency),
+        "--input-file",
+        str(folder / "prompts.jsonl"),
+        "--custom-dataset-type",
+        "single_turn",
+        "--dataset-sampling-strategy",
+        "sequential",  # prompts in file order, like GuideLLM
+        "--output-tokens-mean",
+        str(config["max_tokens"]),
+        "--request-timeout-seconds",
+        str(config["request_timeout_s"]),
+        "--extra-inputs",
+        json.dumps(ctx.request_body_extras),
+        "--artifact-dir",
+        str(artifacts),
+        "--ui",
+        "none",
+        "--no-gpu-telemetry",
+        "--no-server-metrics",  # the app reads /metrics itself, for every engine
+    ]
+    if config["load_mode"] == "duration":
+        # After the time is up AIPerf waits this long for requests still running, then drops
+        # them (its default is 30 s). "Let running requests finish": the request timeout, so
+        # every request finishes or times out. "Cancel running requests": 0.
+        grace = config["request_timeout_s"] if duration_end(config) == "finish" else 0
+        command += ["--benchmark-duration", str(config["duration_seconds"]), "--benchmark-grace-period", f"{grace:g}"]
+    else:
+        command += ["--request-count", str(ctx.request_count(concurrency))]
+    if not version_path:
+        command += ["--custom-endpoint", "/chat/completions" if chat else "/completions"]
+    if ctx.api_key:
+        command += ["--api-key", ctx.api_key]
+    if chat and config["system_prompt"]:
+        command += ["--system-prompt", config["system_prompt"]]
+    if options["use_server_token_count"]:
+        command += ["--use-server-token-count"]
+    # Without this AIPerf tries to download a tokenizer named like the model, which fails
+    # for served names such as "qwen3-0.6b". "builtin" needs no download.
+    command += ["--tokenizer", options["tokenizer"] or "builtin"]
+    if options["request_rate"] > 0:
+        command += ["--request-rate", str(options["request_rate"]), "--arrival-pattern", options["arrival_pattern"]]
+    if options["workers_max"] > 0:
+        command += ["--workers-max", str(options["workers_max"])]
+
+    # 3. Run it.
+    tls_env = {} if ctx.tls_verify else {"AIPERF_HTTP_SSL_VERIFY": "false"}
+    ctx.record_reproduce(
+        "aiperf",
+        command,
+        folder,
+        concurrency,
+        {"prompts.jsonl": ctx.preview_file("aiperf", concurrency)},
+        tls_env,
+        (tagged_note(config, ctx.dry_run) + " " if ctx.tagged else "")
+        + order_note(config, ctx.dry_run)
+        + "Concurrency is the --concurrency value.",
+    )
+    if ctx.dry_run:
+        return {}, []
+    await run_tool(command, {"SSL_CERT_FILE": ctx.ca_bundle, **tls_env}, folder, ctx)
+    if ctx.is_cancelled():
+        return {}, []
+
+    # 4. Per-request records (only the measured phase, not AIPerf's own warm-up).
+    rows = []
+    first_start = None
+    records_path = artifacts / "profile_export.jsonl"
+    for line in records_path.read_text().splitlines() if records_path.exists() else []:
+        record = json.loads(line)
+        meta = record.get("metadata", {})
+        if meta.get("benchmark_phase", "profiling") != "profiling":
+            continue
+        values = {key: _value(metric) for key, metric in (record.get("metrics") or {}).items()}
+        start_ns = meta.get("request_start_ns") or 0
+        first_start = start_ns if first_start is None else min(first_start, start_ns)
+        error = record.get("error")
+        itl = values.get("inter_token_latency")
+        rows.append(
+            {
+                **EMPTY_ROW,
+                "ok": not error,
+                "error": (error.get("message") or json.dumps(error) if isinstance(error, dict) else str(error))[:500]
+                if error
+                else "",
+                "status_code": error.get("code") if isinstance(error, dict) else None,
+                "offset_s": start_ns,
+                "ttft_ms": values.get("time_to_first_token"),
+                "latency_ms": values.get("request_latency"),
+                "itl_ms": itl,
+                "tokens_per_s": values.get("output_token_throughput_per_user"),
+                "prompt_tokens": values.get("usage_prompt_tokens", values.get("input_sequence_length")),
+                "completion_tokens": values.get("usage_completion_tokens", values.get("output_sequence_length")),
+            }
+        )
+    for row in rows:
+        row["offset_s"] = (row["offset_s"] - first_start) / 1e9
+
+    # 5. Copy AIPerf's summary numbers into the common format.
+    report = json.loads((artifacts / "profile_export_aiperf.json").read_text())
+
+    def avg(key, default=0.0):
+        return (report.get(key) or {}).get("avg", default)
+
+    ok = sum(1 for row in rows if row["ok"])
+    metrics = {
+        "requests": len(rows),
+        "ok": ok,
+        "errors": len(rows) - ok,
+        "duration_s": avg("benchmark_duration"),
+        "requests_per_s": avg("request_throughput"),
+        "output_tokens_per_s": avg("output_token_throughput"),
+        "total_tokens_per_s": avg("total_token_throughput", avg("output_token_throughput")),
+        "prompt_tokens": avg("total_usage_prompt_tokens", avg("total_isl")),
+        "completion_tokens": avg("total_usage_completion_tokens", avg("total_output_tokens")),
+    }
+    for name, source in (
+        ("ttft_ms", "time_to_first_token"),
+        ("latency_ms", "request_latency"),
+        ("itl_ms", "inter_token_latency"),
+        ("req_tokens_per_s", "output_token_throughput_per_user"),
+    ):
+        dist = report.get(source)
+        if dist and "p50" in dist:
+            metrics.update({f"{name}_{stat}": dist["avg" if stat == "mean" else stat] for stat in STAT_NAMES})
+    return finish_metrics(metrics, rows), rows
+
+
+ADAPTERS = {"guidellm": run_guidellm, "aiperf": run_aiperf}
+
+
+# ------------------------------------------------------------------ command preview and dispatch
+
+
+async def preview_command(
+    engine: str, config: dict, model: str, base_url: str, api_key: str, concurrency: int, repetition: int = 1
+) -> dict:
+    """The exact command and files the engine would get for one stage (level and repetition), without
+    running it. Its prompts.jsonl preview has the same tags and order as that stage's Download (the
+    seed comes from the settings, as in stage_file)."""
+    folder = Path(tempfile.mkdtemp(prefix="preview-"))
+    try:
+        ctx = StageContext(config, model, base_url, api_key, True, "", lambda: False, seed=download_seed(config))
+        ctx.dry_run = True
+        ctx.set_stage(repetition, concurrency)  # a cache test: concurrency = the count of unique prompts
+        await ADAPTERS[engine](ctx, stage_concurrency(config, concurrency), folder)
+        return ctx.reproduce
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+async def run_external_stage(engine: str, ctx: StageContext, concurrency: int) -> tuple[dict, list[dict]]:
+    """Run one stage with an external tool. Returns (common metrics, common request rows)."""
+    if shutil.which(engine) is None:
+        raise RuntimeError(f"The {ENGINE_LABELS[engine]} tool is not installed in this image")
+    folder = Path(tempfile.mkdtemp(prefix=f"{engine}-"))
+    try:
+        return await ADAPTERS[engine](ctx, concurrency, folder)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)

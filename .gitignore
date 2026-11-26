@@ -1,0 +1,9 @@
+.env
+node_modules/
+dist/
+__pycache__/
+backend/data/
+certs/*
+!certs/README.txt
+test-model/tls/
+.env.bak*
