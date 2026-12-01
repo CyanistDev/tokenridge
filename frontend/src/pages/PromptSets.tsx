@@ -1,7 +1,7 @@
 // Test suites -> Prompt sets tab: named lists of prompts that suites use. Built-in sets (MT-Bench,
 // HumanEval) are locked: they can be viewed and cloned, not edited.
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 import { api, can } from "../api";
 import { NAME_MAX, TEXT_MAX, PROMPT_MAX } from "../constants";
 import { approxTokens, fmt, fmtDate } from "../format";
@@ -12,15 +12,18 @@ import {
   DataTable,
   ErrorBox,
   Field,
+  HoverTip,
   Info,
   MassDelete,
   Modal,
   useDialog,
+  useAction,
   useLoad,
 } from "../components";
+import { Button } from "@/components/ui/button";
 
 /** "12,345 characters · approx 3,087 tokens". */
-function SizeLine({ characters, prefix = "" }: { characters: number; prefix?: string }) {
+export function SizeLine({ characters, prefix = "" }: { characters: number; prefix?: string }) {
   return (
     <span className={"hint" + (characters > PROMPT_MAX && !prefix ? " error-text" : "")}>
       {prefix}
@@ -67,7 +70,8 @@ function PromptSetForm({
   const [description, setDescription] = useState(promptSet?.description ?? "");
   const [prompts, setPrompts] = useState<string[]>(promptSet ? [] : [""]);
   const [loaded, setLoaded] = useState(!promptSet); // an existing set's prompts come from the server
-  const [error, setError] = useState("");
+  const [problem, setProblem] = useState(""); // loading the set, or a file that cannot be added
+  const action = useAction();
   const file = useRef<HTMLInputElement>(null);
   const total = prompts.reduce((sum, p) => sum + p.length, 0);
   const tooLong = prompts.some((p) => p.length > PROMPT_MAX);
@@ -80,7 +84,7 @@ function PromptSetForm({
         setPrompts(full.prompts ?? []);
         setLoaded(true);
       })
-      .catch((e) => setError(e.message));
+      .catch((e) => setProblem(e.message));
   }, [promptSet?.id]);
 
   // 2. Files add prompts at the end (one per file, or one per line of a .jsonl file).
@@ -92,10 +96,10 @@ function PromptSetForm({
     for (const chosen of files) added = added.concat(await promptsFromFile(chosen));
     const tooBig = added.find((p) => p.length > PROMPT_MAX);
     if (tooBig)
-      return setError(
+      return setProblem(
         `A prompt in the file has ${fmt(tooBig.length, 0)} characters; one prompt can have at most ${fmt(PROMPT_MAX, 0)}.`,
       );
-    setError("");
+    setProblem("");
     // A new set's single empty box is replaced instead of kept.
     setPrompts((current) => (current.length === 1 && !current[0].trim() ? added : [...current, ...added]));
     if (!name.trim()) setName(files[0].name.replace(/\.[^.]+$/, "").slice(0, 120));
@@ -103,16 +107,15 @@ function PromptSetForm({
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    try {
-      await api(promptSet ? `/prompt-sets/${promptSet.id}` : "/prompt-sets", promptSet ? "PUT" : "POST", {
+    setProblem("");
+    const ok = await action.run(() =>
+      api(promptSet ? `/prompt-sets/${promptSet.id}` : "/prompt-sets", promptSet ? "PUT" : "POST", {
         name,
         description,
         prompts,
-      });
-      onSaved();
-    } catch (e) {
-      setError((e as Error).message);
-    }
+      }),
+    );
+    if (ok) onSaved();
   }
 
   return (
@@ -122,7 +125,7 @@ function PromptSetForm({
       wide
     >
       <form className="stack" onSubmit={submit}>
-        <ErrorBox error={error} />
+        <ErrorBox error={problem || action.error} />
         {locked && (
           <div className="alert info">
             A built-in set from <b>{promptSet!.source}</b>. It cannot be changed; use <b>Clone</b> on the list to get a
@@ -180,7 +183,7 @@ function PromptSetForm({
             <b>Prompts</b>
             <Info
               text={
-                "Each prompt is sent to the model as one request, exactly as written; a prompt may have many lines.\nThe suite sends them in this order and starts again at the top.\nOne prompt can have up to 1,000,000 characters (approx 250,000 tokens).\nTokens are an estimate (about 4 characters per token in English); the model's tokenizer decides the real number."
+                "One request per prompt, sent exactly as written (a prompt may have several lines).\nSent in this order, then from the top again."
               }
             />
           </span>
@@ -198,14 +201,15 @@ function PromptSetForm({
                     <b>Prompt {index + 1}</b> <SizeLine characters={prompt.length} />
                   </span>
                   {!locked && prompts.length > 1 && (
-                    <button
+                    <Button
+                      variant="danger"
                       type="button"
-                      className="danger"
+
                       onClick={() => setPrompts(prompts.filter((_, i) => i !== index))}
                       aria-label={`Remove prompt ${index + 1}`}
                     >
                       Remove
-                    </button>
+                    </Button>
                   )}
                 </div>
                 <textarea
@@ -222,9 +226,9 @@ function PromptSetForm({
         </div>
         {!locked && loaded && (
           <div className="row gap-8 flex-wrap">
-            <button type="button" onClick={() => setPrompts([...prompts, ""])}>
+            <Button variant="outline" type="button" onClick={() => setPrompts([...prompts, ""])}>
               Add prompt
-            </button>
+            </Button>
             <input
               ref={file}
               type="file"
@@ -237,39 +241,129 @@ function PromptSetForm({
                 e.target.value = "";
               }}
             />
-            <button type="button" onClick={() => file.current?.click()}>
+            <Button variant="outline" type="button" onClick={() => file.current?.click()}>
               Upload files
-            </button>
+            </Button>
             <span className="muted small">
               One prompt per file; a .jsonl file adds one prompt per line. Empty boxes are left out when saving.
             </span>
           </div>
         )}
         <div className="modal-foot">
-          <button type="button" onClick={onClose}>
+          <Button variant="outline" type="button" onClick={onClose}>
             {locked ? "Close" : "Cancel"}
-          </button>
-          {!locked && (
-            <button className="primary" disabled={!loaded || tooLong}>
-              Save
-            </button>
-          )}
+          </Button>
+          {!locked && <Button disabled={!loaded || tooLong}>Save</Button>}
         </div>
       </form>
     </Modal>
   );
 }
 
-/** Suites that use a set, one per line as "#id-name" links. More than 5: the list scrolls in a
- * box five lines high, so one busy set does not make its row very tall. */
-function UsedBy({ suites }: { suites: { id: number; name: string }[] }) {
+/** Suites that use a set or system prompt: their ids as links ("#12"), wrapping; hovering one shows the
+ * suite's name. A link opens that suite. */
+/** What prompt sets and system prompts show alike in their lists. */
+interface LibraryItem {
+  id: number;
+  name: string;
+  description: string;
+  locked: boolean;
+  characters: number;
+  preview: string;
+  used_by: { id: number; name: string }[];
+  created_by: string | null;
+  created_at: string;
+}
+
+/** Name and Type: the first columns of the Prompt sets and System prompts lists. */
+export function libraryLeadColumns<T extends LibraryItem>(): Column<T>[] {
+  return [
+    {
+      key: "name",
+      label: "Name",
+      value: (s) => s.name,
+      filterText: (s) => `${s.name} #${s.id} ${s.description}`,
+      wrap: true,
+      render: (s) => (
+        <>
+          <b>{s.name}</b> <span className="muted small">#{s.id}</span>
+          {s.description && (
+            <div className="muted small clip-text" title={s.description.slice(0, 500)}>
+              {s.description}
+            </div>
+          )}
+        </>
+      ),
+    },
+    {
+      key: "source",
+      label: "Type",
+      value: (s) => (s.locked ? "Built-in" : "Custom"),
+      render: (s) =>
+        s.locked ? (
+          <span className="badge" title="Built-in: view or clone, cannot be changed">
+            🔒 Built-in
+          </span>
+        ) : (
+          <span className="muted">Custom</span>
+        ),
+    },
+  ];
+}
+
+/** Size, the text preview, Used by suites, Created by and Date created. */
+export function libraryInfoColumns<T extends LibraryItem>(previewLabel: string): Column<T>[] {
+  return [
+    {
+      key: "characters",
+      label: "Size",
+      num: true,
+      value: (s) => s.characters,
+      render: (s) => (
+        <>
+          {fmt(s.characters, 0)} chars
+          <div className="muted small">approx {fmt(approxTokens(s.characters), 0)} tokens</div>
+        </>
+      ),
+    },
+    {
+      key: "preview",
+      label: previewLabel,
+      value: (s) => s.preview,
+      wrap: true,
+      render: (s) => <div className="small prompt-preview">{s.preview}</div>,
+    },
+    // Suite ids as links (the name shows on hover); a link opens that suite.
+    {
+      key: "used_by",
+      label: "Used by suites",
+      value: (s) => s.used_by.map((u) => u.id).join(", ") || null,
+      filterText: (s) => s.used_by.map((u) => `#${u.id} ${u.name}`).join(" "),
+      className: "used-col",
+      render: (s) => <UsedBy suites={s.used_by} />,
+    },
+    { key: "created_by", label: "Created by", value: (s) => s.created_by || null },
+    // Built-in items stay on top (newest first otherwise).
+    {
+      key: "created_at",
+      label: "Date created",
+      value: (s) => (s.locked ? "" : s.created_at),
+      filterText: (s) => fmtDate(s.created_at),
+      render: (s) => fmtDate(s.created_at),
+    },
+  ];
+}
+
+export function UsedBy({ suites }: { suites: { id: number; name: string }[] }) {
   if (!suites.length) return <span className="muted">no suite</span>;
   return (
-    <div className={"used-by" + (suites.length > 5 ? " scrolls" : "")}>
+    <div className="used-by">
       {suites.map((u) => (
-        <Link key={u.id} to={`/suites?suite=${u.id}`} onClick={(e) => e.stopPropagation()}>
-          #{u.id}-{u.name}
-        </Link>
+        <HoverTip key={u.id} text={u.name}>
+          <Link to={`/suites?suite=${u.id}`} onClick={(e) => e.stopPropagation()}>
+            #{u.id}
+          </Link>
+        </HoverTip>
       ))}
     </div>
   );
@@ -303,81 +397,9 @@ export function PromptSetsTab({ user }: { user: User }) {
   }
 
   const columns: Column<PromptSet>[] = [
-    {
-      key: "name",
-      label: "Name",
-      value: (s) => s.name,
-      filterText: (s) => `${s.name} #${s.id} ${s.description}`,
-      wrap: true,
-      render: (s) => (
-        <>
-          <b>{s.name}</b> <span className="muted small">#{s.id}</span>
-          {s.description && (
-            <div className="muted small clip-text" title={s.description.slice(0, 500)}>
-              {s.description}
-            </div>
-          )}
-        </>
-      ),
-    },
-    {
-      key: "source",
-      label: "Type",
-      value: (s) => (s.locked ? "Built-in" : "Custom"),
-      render: (s) =>
-        s.locked ? (
-          <span className="badge" title="Built-in: view or clone, cannot be changed">
-            🔒 Built-in
-          </span>
-        ) : (
-          <span className="muted">Custom</span>
-        ),
-    },
+    ...libraryLeadColumns<PromptSet>(),
     { key: "count", label: "Prompts", num: true, value: (s) => s.count },
-    {
-      key: "characters",
-      label: "Size",
-      num: true,
-      value: (s) => s.characters,
-      render: (s) => (
-        <>
-          {fmt(s.characters, 0)} chars
-          <div className="muted small">approx {fmt(approxTokens(s.characters), 0)} tokens</div>
-        </>
-      ),
-    },
-    {
-      key: "preview",
-      label: "First prompt",
-      value: (s) => s.preview,
-      wrap: true,
-      render: (s) => (
-        <div
-          className="small"
-          style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: 60, overflow: "hidden", maxWidth: 380 }}
-        >
-          {s.preview}
-        </div>
-      ),
-    },
-    // Suite ids as links (the name shows on hover); a link opens that suite.
-    {
-      key: "used_by",
-      label: "Used by suites",
-      value: (s) => s.used_by.map((u) => u.id).join(", ") || null,
-      filterText: (s) => s.used_by.map((u) => `#${u.id} ${u.name}`).join(" "),
-      className: "used-col",
-      render: (s) => <UsedBy suites={s.used_by} />,
-    },
-    { key: "created_by", label: "Created by", value: (s) => s.created_by || null },
-    // Built-in sets stay on top (newest first otherwise).
-    {
-      key: "created_at",
-      label: "Date created",
-      value: (s) => (s.locked ? "" : s.created_at),
-      filterText: (s) => fmtDate(s.created_at),
-      render: (s) => fmtDate(s.created_at),
-    },
+    ...libraryInfoColumns<PromptSet>("First prompt"),
     {
       key: "actions",
       label: "",
@@ -388,25 +410,34 @@ export function PromptSetsTab({ user }: { user: User }) {
       render: (s) => (
         <div className="row justify-end">
           {s.locked ? (
-            <button onClick={() => setEditing(s)}>View</button>
+            <Button variant="outline" onClick={() => setEditing(s)}>
+              View
+            </Button>
           ) : (
-            canEdit && <button onClick={() => setEditing(s)}>Edit</button>
+            canEdit && (
+              <Button variant="outline" onClick={() => setEditing(s)}>
+                Edit
+              </Button>
+            )
           )}
           {canEdit && (
-            <button onClick={() => clone(s)} title="Make a copy you can edit">
+            <Button variant="outline" onClick={() => clone(s)} title="Make a copy you can edit">
               Clone
-            </button>
+            </Button>
           )}
-          {can(user, "admin") && !s.locked && (
-            <button
-              className="danger"
-              onClick={() => remove(s)}
-              disabled={s.used_by.length > 0}
-              title={s.used_by.length ? "Used by a suite: remove it there first" : undefined}
-            >
-              Delete
-            </button>
-          )}
+          {can(user, "admin") &&
+            !s.locked &&
+            (s.used_by.length > 0 ? (
+              <HoverTip text="Used by a suite: remove it there first" className="inline-flex">
+                <Button variant="danger" disabled>
+                  Delete
+                </Button>
+              </HoverTip>
+            ) : (
+              <Button variant="danger" onClick={() => remove(s)}>
+                Delete
+              </Button>
+            ))}
         </div>
       ),
     },
@@ -434,11 +465,7 @@ export function PromptSetsTab({ user }: { user: User }) {
               }}
             />
           )}
-          {canEdit && (
-            <button className="primary" onClick={() => setEditing("new")}>
-              New prompt set
-            </button>
-          )}
+          {canEdit && <Button onClick={() => setEditing("new")}>New prompt set</Button>}
         </div>
       </div>
       <ErrorBox error={error} />

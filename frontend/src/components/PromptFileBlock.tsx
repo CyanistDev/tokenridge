@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import { Info } from "./Info";
 import { SearchSelect } from "./SearchSelect";
+import { Button } from "@/components/ui/button";
 
 /**
  * prompts.jsonl in Show command and "Reproduce without the app": a short preview to read, and a
@@ -28,7 +29,7 @@ export function PromptFileBlock({
   levelLabel?: string;
   onDownload: (level: number, repetition: number) => Promise<void>;
   /** Show command: the level chosen at the top of the window, so this block has no level picker of
-   *  its own (owner, 2026-11-24); its preview shows that stage's real tags and order. */
+   *  its own; its preview shows that stage's real tags and order. */
   level?: number;
   /** Show command: the Repetition ID is kept by the window (it loads that stage's preview). */
   repetition?: number;
@@ -80,14 +81,14 @@ export function PromptFileBlock({
               }))}
             />
           </label>
-          <button type="button" className="link" onClick={download}>
+          <Button variant="link" type="button" onClick={download}>
             Download
-          </button>
+          </Button>
           <Info
             text={
               realPreview
-                ? "Preview: the first lines of this level and repetition. Download: the whole file."
-                : "Preview: the first lines in list order. Download: the whole file of one level and repetition."
+                ? "Preview: the first lines of this level and repetition.\nDownload: the whole file."
+                : "Preview: the first lines in list order.\nDownload: the whole file of one level and repetition."
             }
             content={<PromptFileHelp realPreview={realPreview} />}
           />

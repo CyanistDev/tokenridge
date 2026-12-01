@@ -55,6 +55,19 @@ export async function downloadFile(path: string, filename: string, method = "GET
   setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
 }
 
+/** Endpoints were added, changed or deleted: lists kept open elsewhere (the AI assistant's) load again. */
+export const ENDPOINTS_CHANGED = "endpoints-changed";
+export const announceEndpointsChanged = () => window.dispatchEvent(new Event(ENDPOINTS_CHANGED));
+
+/** Save text the page already has as a file in the browser's downloads. */
+export function saveTextFile(text: string, filename: string): void {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
+}
+
 /** Credentials go to the server as an HTTP Basic auth header. */
 export function basicHeader(username: string, password: string): Record<string, string> {
   const bytes = new TextEncoder().encode(`${username}:${password}`);

@@ -1,8 +1,16 @@
-// Dialog windows: Modal, and useDialog for in-app questions and confirmations.
+// Dialog windows: Modal (shadcn/ui Dialog), and useDialog for in-app questions and confirmations.
 import { ReactNode, useState } from "react";
+import { Dialog as DialogPrimitive } from "radix-ui";
+import { XIcon } from "lucide-react";
 import { Field, CharCount } from "./FormFields";
+import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 
-/** Dialog window. `actions` are shown at the top right, next to the title. */
+/**
+ * Dialog window. `actions` are shown at the top right, next to the title.
+ * Not modal on purpose: the AI assistant panel next to it stays usable, and menus of pickers inside
+ * it are not treated as "outside". Escape does not close it, so a half-filled form is never lost.
+ */
 export function Modal({
   title,
   onClose,
@@ -17,15 +25,28 @@ export function Modal({
   children: ReactNode;
 }) {
   return (
-    <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className={"modal" + (wide ? " wide" : "")} role="dialog" aria-label={title}>
-        <div className="modal-head">
-          <h1 style={{ margin: 0, fontSize: 18 }}>{title}</h1>
-          {actions && <div className="row">{actions}</div>}
-        </div>
-        {children}
+    <DialogPrimitive.Root open modal={false}>
+      <div className="overlay bg-black/50" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+        <DialogPrimitive.Content
+          className={cn(
+            "modal relative rounded-xl border bg-card text-card-foreground shadow-lg outline-none",
+            wide && "wide",
+          )}
+          aria-describedby={undefined}
+          onInteractOutside={(e) => e.preventDefault()}
+          onEscapeKeyDown={(e) => e.preventDefault()}
+        >
+          <div className="modal-head pr-8">
+            <DialogPrimitive.Title className="m-0 text-xl font-semibold tracking-tight">{title}</DialogPrimitive.Title>
+            {actions && <div className="row">{actions}</div>}
+          </div>
+          <button type="button" onClick={onClose} className="modal-close" aria-label="Close" title="Close">
+            <XIcon className="size-4" />
+          </button>
+          {children}
+        </DialogPrimitive.Content>
       </div>
-    </div>
+    </DialogPrimitive.Root>
   );
 }
 
@@ -93,12 +114,12 @@ export function useDialog() {
           </Field>
         )}
         <div className="modal-foot mt-4">
-          <button type="button" onClick={() => close(null)}>
+          <Button variant="outline" type="button" onClick={() => close(null)}>
             Cancel
-          </button>
-          <button className={request.danger ? "primary danger-fill" : "primary"} autoFocus={!request.input}>
+          </Button>
+          <Button variant={request.danger ? "destructive" : "default"} autoFocus={!request.input}>
             {request.confirmLabel ?? "Save"}
-          </button>
+          </Button>
         </div>
       </form>
     </Modal>

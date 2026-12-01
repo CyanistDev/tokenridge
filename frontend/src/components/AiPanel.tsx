@@ -1,15 +1,16 @@
 // The AI assistant panel on the right of every page: endpoint, chat, questions and proposal cards.
 import { FormEvent, KeyboardEvent, ReactNode, useEffect, useRef, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { api, can } from "../api";
+import { announceEndpointsChanged, api, can, ENDPOINTS_CHANGED } from "../api";
 import { AiEvent, closeAi, isLocalUrl, openAi, pageForServer, streamTurn, takePrompt, useAi } from "../ai";
 import { fmtDate } from "../format";
-import { AiChat, AiChatDetail, AiMessage, Endpoint, User } from "../types";
+import { AiChat, AiChatDetail, AiMessage, AiTodoStep, Endpoint, User } from "../types";
 import { ErrorBox } from "./Status";
 import { SearchSelect } from "./SearchSelect";
 import { useLoad } from "./useLoad";
+import { Button } from "@/components/ui/button";
 
 type Choice = number | "custom" | null;
 type Custom = { base_url: string; model: string; api_key: string; tls_verify: boolean };
@@ -46,6 +47,9 @@ function stepLabel(name: string, args: Record<string, unknown> = {}): string {
   const ids = Array.isArray(args.run_ids) ? (args.run_ids as number[]).map((i) => `#${i}`).join(", ") : "";
   const labels: Record<string, string> = {
     list_runs: "Looked at the runs",
+    list_items: `Looked at the ${String(args.kind ?? "list")
+      .replace("_", " ")
+      .replace("suites", "test suites")}`,
     get_run: `Read run #${args.run_id ?? ""}`,
     compare_runs: `Compared runs ${ids}`,
     list_suites: "Looked at the test suites",
@@ -66,6 +70,7 @@ function stepLabel(name: string, args: Record<string, unknown> = {}): string {
     propose_prompt_set: "Proposal for a prompt set",
     propose_change: "Proposal for a change",
     ask_user: "Question for you",
+    update_todo_list: "Updated the to-do list",
   };
   return labels[name] ?? name.replace(/_/g, " ");
 }
@@ -190,9 +195,9 @@ function QuestionCard({
         )}
       </div>
       {question.multiple && open && (
-        <button className="primary mt-8" disabled={!picked.length || busy} onClick={() => onAnswer(picked.join(", "))}>
+        <Button className="mt-8" disabled={!picked.length || busy} onClick={() => onAnswer(picked.join(", "))}>
           Send
-        </button>
+        </Button>
       )}
       {open && <div className="muted small mt-8">Or type your own answer below.</div>}
     </div>
@@ -226,6 +231,21 @@ function ProposalCard({
   return (
     <div className={"ai-card proposal" + (open ? "" : " answered")}>
       <div className="ai-card-title">{proposal.title}</div>
+      {proposal.action && (
+        <div
+          className={"ai-card-action" + (proposal.danger ? " danger" : "")}
+          title="Written by the app, not by the AI"
+        >
+          {proposal.action}
+        </div>
+      )}
+      {(proposal.facts?.length ?? 0) > 0 && (
+        <ul className="ai-facts" title="Written by the app, not by the AI">
+          {proposal.facts?.map((line) => (
+            <li key={line}>{line}</li>
+          ))}
+        </ul>
+      )}
       <ul className="ai-summary">
         {proposal.summary.filter(Boolean).map((line) => (
           <li key={line}>{line}</li>
@@ -255,25 +275,26 @@ function ProposalCard({
       </details>
       {open ? (
         <div className="row mt-8">
-          <button
-            className={"primary" + (proposal.danger ? " danger-fill" : "")}
+          <Button
+            variant={proposal.danger ? "destructive" : "default"}
             disabled={busy || (!!proposal.name_field && !name.trim())}
             onClick={() => onConfirm(proposal.name_field ? name.trim() : null, apiKey || null)}
           >
             Confirm
-          </button>
+          </Button>
           {proposal.form && (
-            <button
+            <Button
+              variant="outline"
               type="button"
               onClick={openForm}
               title="Open the form filled in, to check or change it before saving"
             >
               Open in form
-            </button>
+            </Button>
           )}
-          <button type="button" onClick={onCancel} disabled={busy}>
+          <Button variant="outline" type="button" onClick={onCancel} disabled={busy}>
             Cancel
-          </button>
+          </Button>
         </div>
       ) : (
         <div className="row mt-8">
@@ -282,14 +303,55 @@ function ProposalCard({
           {message.state === "cancelled" && <span className="muted">Cancelled</span>}
           {message.state === "skipped" && <span className="muted">Not confirmed</span>}
           {message.state === "done" && message.link && (
-            <button type="button" onClick={() => navigate(message.link!)}>
+            <Button variant="outline" type="button" onClick={() => navigate(message.link!)}>
               Open
-            </button>
+            </Button>
           )}
         </div>
       )}
     </div>
   );
+}
+
+/** The plan of a longer request: finished steps ticked, the next one marked while the assistant works. */
+function TodoCard({ steps, working }: { steps: AiTodoStep[]; working: boolean }) {
+  const next = steps.findIndex((step) => !step.done);
+  const done = steps.filter((step) => step.done).length;
+  return (
+    <div className="ai-todo">
+      <div className="ai-todo-head">
+        To-do{" "}
+        <span className="muted">
+          {done} of {steps.length} done
+        </span>
+      </div>
+      <ol className="ai-todo-list">
+        {steps.map((step, index) => {
+          const state = step.done ? "done" : working && index === next ? "now" : "open";
+          return (
+            <li key={index} className={state}>
+              <span className="ai-todo-mark">{state === "done" ? "✓" : state === "now" ? "…" : "○"}</span>
+              {step.text}
+            </li>
+          );
+        })}
+      </ol>
+    </div>
+  );
+}
+
+/** For every request: its newest to-do list, and the first list message where it is shown. */
+function todoLists(messages: AiMessage[]) {
+  const newest = new Map<number, AiTodoStep[]>();
+  let first: number | null = null;
+  for (const message of messages) {
+    if (message.role === "user") first = null;
+    else if (message.todo) {
+      first ??= message.id;
+      newest.set(first, message.todo);
+    }
+  }
+  return newest;
 }
 
 /** The saved messages of a chat, in order. */
@@ -307,7 +369,14 @@ function Messages({
   onCancel: (message: AiMessage) => void;
 }) {
   const nodes: ReactNode[] = [];
+  const todos = todoLists(messages);
+  const lastTodo = [...todos.keys()].pop();
   for (const message of messages) {
+    if (message.todo) {
+      const steps = todos.get(message.id);
+      if (steps) nodes.push(<TodoCard key={message.id} steps={steps} working={busy && message.id === lastTodo} />);
+      continue;
+    }
     if (message.role === "user") {
       nodes.push(
         <div key={message.id} className="ai-user">
@@ -464,6 +533,11 @@ export function AiPanel({ user }: { user: User }) {
   const ai = useAi();
   const navigate = useNavigate();
   const endpoints = useLoad(() => api<Endpoint[]>("/endpoints"), []);
+  // Read again only when endpoints change (no polling): the panel stays open while pages change.
+  useEffect(() => {
+    window.addEventListener(ENDPOINTS_CHANGED, endpoints.reload);
+    return () => window.removeEventListener(ENDPOINTS_CHANGED, endpoints.reload);
+  }, [endpoints.reload]);
   const allowCustom = can(user, "tester");
   const [choice, setChoice] = useState<Choice>(() => {
     const saved = readStored(CHOICE_KEY);
@@ -638,6 +712,7 @@ export function AiPanel({ user }: { user: User }) {
     if (!chatId || busy) return;
     if (!endpointBody()) return setError("Choose an endpoint for the assistant first.");
     await stream(chatId, `/chats/${chatId}/proposals/${message.id}/confirm`, { ...turnBody(), name, api_key: apiKey });
+    announceEndpointsChanged(); // the confirmed card may have added or changed one
   }
 
   async function cancel(message: AiMessage) {
@@ -706,9 +781,9 @@ export function AiPanel({ user }: { user: User }) {
           <button className="ai-head-btn small" onClick={newChat} disabled={busy} title="Start a new, empty chat">
             New chat
           </button>
-          <button className="ghost small" onClick={closeAi} title="Close the assistant (the chat is kept)">
+          <Button variant="ghost" size="sm" onClick={closeAi} title="Close the assistant (the chat is kept)">
             ✕
-          </button>
+          </Button>
         </div>
       </div>
       <EndpointPicker
@@ -727,9 +802,9 @@ export function AiPanel({ user }: { user: User }) {
           {allowCustom ? (
             <>
               Add one on the <Link to="/endpoints">Endpoints</Link> page, or{" "}
-              <button type="button" className="link" onClick={() => setChoice("custom")}>
+              <Button variant="link" type="button" onClick={() => setChoice("custom")}>
                 use a custom endpoint
-              </button>
+              </Button>
               .
             </>
           ) : (
@@ -742,8 +817,10 @@ export function AiPanel({ user }: { user: User }) {
           {history.length === 0 && <div className="muted">No chats yet.</div>}
           {history.map((c) => (
             <div key={c.id} className={"ai-history-row" + (c.id === chatId ? " current" : "")}>
-              <button
-                className="ghost grow text-left"
+              <Button
+                variant="ghost"
+                className="grow text-left"
+
                 onClick={() => {
                   markUsed();
                   setChatId(c.id);
@@ -752,10 +829,10 @@ export function AiPanel({ user }: { user: User }) {
               >
                 <span className="ai-history-title">{c.title}</span>
                 <span className="muted small">{fmtDate(c.updated_at, "short")}</span>
-              </button>
-              <button className="ghost small" onClick={() => removeChat(c.id)} title="Delete this chat">
+              </Button>
+              <Button variant="ghost" size="sm" onClick={() => removeChat(c.id)} title="Delete this chat">
                 Delete
-              </button>
+              </Button>
             </div>
           ))}
         </div>
@@ -813,13 +890,11 @@ export function AiPanel({ user }: { user: User }) {
               aria-label="Message to the assistant"
             />
             {busy ? (
-              <button type="button" onClick={() => abort.current?.abort()} title="Stop the answer">
+              <Button variant="outline" type="button" onClick={() => abort.current?.abort()} title="Stop the answer">
                 Stop
-              </button>
+              </Button>
             ) : (
-              <button className="primary" disabled={!text.trim()}>
-                Send
-              </button>
+              <Button disabled={!text.trim()}>Send</Button>
             )}
           </form>
         </div>

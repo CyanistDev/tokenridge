@@ -1,6 +1,6 @@
-import { Fragment, ReactNode, useEffect, useRef, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
-import { api, can, downloadFile } from "../api";
+import { Fragment, ReactNode, useEffect, useState } from "react";
+import { Link, useNavigate, useParams } from "react-router";
+import { api, can, downloadFile, saveTextFile } from "../api";
 import { NAME_MAX, TEXT_MAX } from "../constants";
 import {
   cacheNote,
@@ -11,10 +11,16 @@ import {
   fmtDate,
   fmtDuration,
   mean,
+  fmtDurationWords,
   pauseWaitNote,
+  statusOfSet,
+  StatusColour,
+  STATUS_COLOUR,
+  UNFINISHED,
   statusLabel,
   runTitle,
   serverMean,
+  systemPromptText,
 } from "../format";
 import { EXPLAIN } from "../texts";
 import { Level, ServerMetricsOptions, SetMember, Run, Stage, SuiteConfig, User } from "../types";
@@ -26,7 +32,9 @@ import {
   DataTable,
   ErrorBox,
   Info,
+  HIGHER_IS_BETTER,
   LineCard,
+  LOWER_IS_BETTER,
   PromptFileBlock,
   StatusBadge,
   Tabs,
@@ -37,7 +45,16 @@ import {
 import { CompareRun, MetricCard, SECTIONS, Swatch } from "./Compare";
 import { describePerLevel } from "./Suites";
 import { TaskIcon } from "../components/TaskList";
+import { RunTasks } from "./RunTasks";
 import { useAiPage } from "../ai";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { ChevronDown } from "lucide-react";
 
 // ─── Chart rows from the results ────────────────────────────────────────────
 
@@ -60,6 +77,9 @@ const SERVER_KEYS: [string, string, number][] = [
   ["kv_max", "vllm:kv_cache_usage_perc.max", 100],
   ["cache_hit_pct", "vllm:prefix_cache_hit_rate.avg", 100], // share of prompt tokens found in the prefix cache
 ];
+// Of the two lines of "Requests on the server", only the waiting one has a better direction.
+const WAITING_GOAL = "Lower is better for Waiting.";
+
 const CACHE_HIT_INFO =
   'Share of the prompt tokens the server found in its prefix cache during each level, so it did not have to read them again.\nNeeds: the server metrics "Prefix cache lookups" and "Prefix cache hits".\nWith Avoid prefix-cache hits on: it should stay low (a shared system prompt may still be cached).';
 
@@ -294,7 +314,7 @@ function ColdWarmView({ run, levels, stages }: { run: Run; levels: Level[]; stag
         server's cache holds a count, warm is much faster than cold; where warm becomes as slow as cold, the cache is
         full.
         <Info text={COLD_WARM_INFO} />
-        {!hasHits && " Turn on vLLM server metrics in the suite to also see the prefix-cache hit rate."}
+        {!hasHits && ` ${noHitRateHint(run)}`}
       </div>
       <Group
         title="Cache filling"
@@ -396,6 +416,8 @@ function ColdWarmView({ run, levels, stages }: { run: Run; levels: Level[]; stag
 /** Compact pane at the top of the run page: name, suite, load type, tags, server metrics, levels, repetitions. */
 function RunFacts({ run, serverSetup }: { run: Run; serverSetup: ServerMetricsOptions }) {
   const c = run.config!;
+  const set = isSet(run); // of the whole test; its runs share the suite, engine and agent
+  const members = set ? run.group! : [run];
   const cacheTest = isCacheTest(c);
   const tags = cacheTest
     ? "On · new tags for each count"
@@ -406,13 +428,19 @@ function RunFacts({ run, serverSetup }: { run: Run; serverSetup: ServerMetricsOp
         : "On · new every repetition";
   // Two rows: what ran where, then how the load was made.
   const first: [string, string][] = [
-    ["Name", `#${run.id} ${run.name}`],
+    set
+      ? ["Name", `${run.name} (${members.map((member) => `#${member.id}`).join(", ")})`]
+      : ["Name", `#${run.id} ${run.name}`],
     ["Suite", run.suite_name],
-    ["Endpoint / model", `${run.endpoint_name} · ${run.model}`],
+    [
+      set ? "Endpoints / models" : "Endpoint / model",
+      [...new Set(members.map((member) => `${member.endpoint_name} · ${member.model}`))].join(", "),
+    ],
     [
       "Engine",
       `${run.engine_label}${run.summary?.engine_version && run.engine !== "builtin" ? ` ${run.summary.engine_version}` : ""}`,
     ],
+    ["Agent", run.agent_name || "— (ran inside the app)"],
   ];
   const second: [string, string][] = [
     ["Load type", loadTypeLabel(c)],
@@ -449,30 +477,44 @@ function CodeBlock({ title, text }: { title: string; text: string }) {
     <div>
       <div className="row small justify-between">
         <b>{title}</b>
-        <CopyButton text={text} className="link" />
+        <CopyButton text={text} variant="link" />
       </div>
       <CommandText text={text} />
     </div>
   );
 }
 
-/** "Download" button with the CSV files, each explained in one line. Closes on a click outside. */
-function DownloadMenu({ url }: { url: (query: string) => string }) {
-  const [open, setOpen] = useState(false);
-  const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const close = (e: MouseEvent) => {
-      if (!box.current?.contains(e.target as Node)) setOpen(false);
-    };
-    document.addEventListener("mousedown", close);
-    return () => document.removeEventListener("mousedown", close);
-  }, [open]);
-  const files: [string, string, string][] = [
+/** Why a KV cache filling run shows no prefix-cache hit rate. */
+function noHitRateHint(run: Run): string {
+  if (!serverSetupOf(run).enabled) {
+    return "Turn on vLLM server metrics in the suite to also see the prefix-cache hit rate.";
+  }
+  return "No prefix-cache hit rate: the server did not report it, or its metric is not selected in the suite.";
+}
+
+/** Why a run has no server numbers to download, or "" when it has them (same words as on Compare). */
+function serverMissing(run: Run, serverSetup: ServerMetricsOptions): string {
+  if (!serverSetup.enabled) return "Switched off for the suite of this run.";
+  if (!(run.stages ?? []).some((stage) => stage.vllm?.available)) return "Not available for this endpoint.";
+  return "";
+}
+
+/** "Download CSV" menu (shadcn/ui DropdownMenu): the CSV files, each explained in one line; a file the
+ * run has no data for is greyed out with the reason. */
+function DownloadMenu({
+  url,
+  serverReason,
+  timelineReason,
+}: {
+  url: (query: string) => string;
+  serverReason: string;
+  timelineReason: string;
+}) {
+  const files: [string, string, string, string?][] = [
     [
       "format=csv&kind=summary",
       "Summary (CSV)",
-      "One row per concurrency level: the average of the repetitions and how much they varied. Start here.",
+      "One row per concurrency level: the average of the repetitions and how much they varied, request results and vLLM server metrics (empty when not read). Start here.",
     ],
     [
       "format=csv&kind=stages",
@@ -486,26 +528,42 @@ function DownloadMenu({ url }: { url: (query: string) => string }) {
     ],
     [
       "format=csv&kind=server",
-      "vLLM server metrics (CSV)",
+      "vLLM server metrics per stage (CSV)",
       "One row per stage with the numbers the vLLM server reported on /metrics.",
+      serverReason,
+    ],
+    [
+      "format=csv&kind=timeline",
+      "vLLM server metrics, every second (CSV)",
+      "One row per reading (about every second): requests running and waiting, KV cache use, tokens per second.",
+      serverReason || timelineReason,
     ],
   ];
   return (
-    <div className="menu" ref={box}>
-      <button aria-expanded={open} aria-haspopup="menu" onClick={() => setOpen(!open)}>
-        Download CSV ▾
-      </button>
-      {open && (
-        <div className="menu-list" role="menu">
-          {files.map(([query, title, explain]) => (
-            <a key={query} role="menuitem" href={url(query)} onClick={() => setOpen(false)}>
-              {title}
-              <small>{explain}</small>
-            </a>
-          ))}
-        </div>
-      )}
-    </div>
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button variant="outline">
+          Download CSV <ChevronDown />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-80">
+        {files.map(([query, title, explain, missing]) =>
+          missing ? (
+            <DropdownMenuItem key={query} disabled className="flex-col items-start gap-0.5">
+              <span className="font-medium">{title}</span>
+              <span className="text-xs text-muted-foreground">No data: {missing}</span>
+            </DropdownMenuItem>
+          ) : (
+            <DropdownMenuItem key={query} asChild className="flex-col items-start gap-0.5">
+              <a href={url(query)} className="text-foreground no-underline hover:no-underline">
+                <span className="font-medium">{title}</span>
+                <span className="text-xs text-muted-foreground">{explain}</span>
+              </a>
+            </DropdownMenuItem>
+          ),
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 
@@ -552,7 +610,7 @@ function spreadText(level: Level, key: string): string {
   return stat && stat.n > 1 ? ` · ± ${fmt(stat.std)}` : "";
 }
 
-function Tile({
+export function Tile({
   label,
   value,
   unit,
@@ -562,7 +620,7 @@ function Tile({
   label: string;
   value: string;
   unit?: string;
-  sub?: string;
+  sub?: ReactNode;
   info?: string;
 }) {
   return (
@@ -598,7 +656,32 @@ function levelWording(cacheTest: boolean) {
 }
 type LevelWording = ReturnType<typeof levelWording>;
 
-/** What the buttons at the top of the page do. */
+/** Status, start and end of the whole test: of the set when the run is part of one, else of the run. */
+function wholeTest(run: Run): { status: string; start: string | null; end: string | null } {
+  const group = run.group ?? [];
+  if (group.length < 2) return { status: run.status, start: run.started_at, end: run.finished_at };
+  const sorted = (times: (string | null | undefined)[]) =>
+    times.filter((time): time is string => !!time).sort((a, b) => new Date(a).getTime() - new Date(b).getTime());
+  const start = sorted(group.map((member) => member.started_at))[0] ?? null;
+  const now = statusOfSet(group);
+  // Between two runs the next one is queued: the test itself has started and goes on.
+  const status = now === "queued" && start ? "running" : now;
+  // A canceled pause can end after the last run did.
+  const ends = sorted(group.flatMap((member) => [member.finished_at, member.pause_ended_at]));
+  const end = UNFINISHED.includes(status) ? null : (ends[ends.length - 1] ?? start);
+  return { status, start, end };
+}
+
+/** The notes of the whole test. Its runs share them; tests from before 2026-11-29 may have different ones,
+ * shown together so that editing them loses nothing. */
+function testNotes(run: Run): string {
+  const all = isSet(run) ? run.group!.map((member) => member.notes) : [run.notes];
+  return [...new Set(all.filter(Boolean))].join("\n");
+}
+
+const isSet = (run: Run) => (run.group?.length ?? 0) > 1;
+
+/** What the buttons at the top of the page do (for the whole test). */
 type RunActions = {
   startSaved: () => void;
   runAgain: () => void;
@@ -627,8 +710,10 @@ export function RunDetailPage({ user }: { user: User }) {
   const dialog = useDialog();
   const run = data?.[0];
   const samples = data?.[1] ?? [];
-  const active = run ? ["queued", "running", "paused"].includes(run.status) : true;
-  useEffect(() => setPollMs(active ? 2000 : 0), [active]);
+  const active = run ? UNFINISHED.includes(run.status) : true;
+  // This run is over but its set goes on: the header, tabs and pauses are kept up to date, less often.
+  const setGoesOn = run?.group?.some((member) => UNFINISHED.includes(member.status)) ?? false;
+  useEffect(() => setPollMs(active ? 2000 : setGoesOn ? 10_000 : 0), [active, setGoesOn]);
   useAiPage(run ? `Run #${run.id} "${runTitle(run)}" (${run.status})` : `Run #${id}`);
 
   if (error && !run) return <ErrorBox error={error} />;
@@ -645,15 +730,15 @@ export function RunDetailPage({ user }: { user: User }) {
   }
   async function rename() {
     const name = await dialog.ask({
-      title: "Rename run",
-      input: { label: "Run name", initial: run!.name, minLength: 1, maxLength: NAME_MAX },
+      title: "Rename test",
+      input: { label: "Test name", initial: run!.name, minLength: 1, maxLength: NAME_MAX },
     });
     if (name && name !== run!.name) await change(`/runs/${id}`, "PATCH", { name });
   }
   async function editNotes() {
     const notes = await dialog.ask({
-      title: "Notes for this run",
-      input: { label: "Notes", initial: run!.notes, maxLength: TEXT_MAX },
+      title: "Notes for this test",
+      input: { label: "Notes", initial: testNotes(run!), maxLength: TEXT_MAX },
     });
     if (notes !== null) await change(`/runs/${id}`, "PATCH", { notes });
   }
@@ -667,14 +752,16 @@ export function RunDetailPage({ user }: { user: User }) {
   }
   async function remove() {
     const yes = await dialog.confirm({
-      title: "Delete this run?",
-      message: `"${runTitle(run!)}" and all its results will be deleted. This cannot be undone.`,
+      title: "Delete this test?",
+      message: isSet(run!)
+        ? `All ${run!.group!.length} runs of "${run!.name}" and their results will be deleted. This cannot be undone.`
+        : `"${runTitle(run!)}" and all its results will be deleted. This cannot be undone.`,
       confirmLabel: "Delete",
       danger: true,
     });
     if (!yes) return;
     try {
-      await api(`/runs/${id}`, "DELETE");
+      await api(`/runs/${id}/test`, "DELETE");
       navigate("/runs");
     } catch (e) {
       showError(e as Error);
@@ -687,15 +774,20 @@ export function RunDetailPage({ user }: { user: User }) {
     clone: () => navigate(`/runs?clone=${run.id}`),
     rename,
     editNotes,
-    continueSet: () => continueRun(id!),
+    continueSet: () => continueRun(run.group?.find((member) => member.status === "paused")?.id ?? run.id),
     cancel: () => change(`/runs/${id}/cancel`, "POST"),
     remove,
   };
 
   return (
     <div className="stack">
-      <RunHeader run={run} user={user} active={active} serverSetup={serverSetup} actions={actions} />
-      {(run.group?.length ?? 0) > 1 && <SetTabs run={run} pauseTab={pauseTab} setPauseTab={setPauseTab} />}
+      <RunHeader run={run} user={user} serverSetup={serverSetup} sampleCount={samples.length} actions={actions} />
+      {(run.group?.length ?? 0) > 1 && (
+        <div>
+          <SetTabs run={run} pauseTab={pauseTab} setPauseTab={setPauseTab} />
+          <TabTimes run={run} pauseTab={pauseTab} />
+        </div>
+      )}
       {dialog.node}
       <ErrorBox error={error} />
       {/* The Pause tab is open: its panel instead of this run's results. */}
@@ -725,6 +817,7 @@ export function RunDetailPage({ user }: { user: User }) {
               </div>
             )}
             {active && <LiveProgress run={run} />}
+            <RunTasks run={run} />
             <RunResults
               run={run}
               samples={samples}
@@ -749,19 +842,34 @@ export function RunDetailPage({ user }: { user: User }) {
 function RunHeader({
   run,
   user,
-  active,
   serverSetup,
+  sampleCount,
   actions,
 }: {
   run: Run;
   user: User;
-  active: boolean;
   serverSetup: ServerMetricsOptions;
+  sampleCount: number;
   actions: RunActions;
 }) {
-  const saved = run.status === "saved";
+  // Everything here is about the whole test: of a set, all its runs; else the run itself.
+  const test = wholeTest(run);
+  const set = isSet(run);
+  const saved = test.status === "saved";
+  const goingOn = UNFINISHED.includes(test.status);
+  const notes = testNotes(run);
+  const paused = set ? run.group!.find((member) => member.status === "paused") : run;
   const tester = can(user, "tester");
-  const exportUrl = (query: string) => `/api/runs/${run.id}/export?${query}`;
+  const exportUrl = (query: string) => `/api/runs/${run.id}/export?${query}${set ? "&whole_test=true" : ""}`;
+  // A file of a set has data when any of its runs has.
+  const noServer = !set
+    ? serverMissing(run, serverSetup)
+    : !serverSetup.enabled
+      ? "Switched off for the suite of this test."
+      : run.group!.some((member) => member.has_server_metrics)
+        ? ""
+        : "Not available for these endpoints.";
+  const hasReadings = set ? run.group!.some((member) => member.has_readings) : sampleCount > 0;
   return (
     <div className="stack-tight run-head">
       <div className="page-head mb-0 items-center">
@@ -771,76 +879,107 @@ function RunHeader({
           </div>
           <div className="row">
             <h1>{run.name}</h1>
-            {run.variant && (
-              <span className="badge" title="Label of this run in its set">
+            {!set && run.variant && (
+              <span className="badge" title="Label of this run">
                 {run.variant}
               </span>
             )}
-            <StatusBadge status={run.status} />
+            <StatusBadge status={test.status} />
           </div>
           <div className="muted small">
-            Started {fmtDate(run.started_at)} by {run.created_by} · took {fmtDuration(run.started_at, run.finished_at)}
-            {run.notes && <> · Notes: {run.notes}</>}
+            Started {fmtDate(test.start)} by {run.created_by} · {goingOn ? "running for" : "took"}{" "}
+            {fmtDuration(test.start, test.end)}
+            {notes && <> · Notes: {notes}</>}
           </div>
         </div>
         <div className="row">
-          {tester && saved && (
-            <button className="primary" onClick={actions.startSaved}>
-              Run now
-            </button>
-          )}
-          {tester && !active && !saved && (
-            <button
+          {tester && saved && <Button onClick={actions.startSaved}>Run now</Button>}
+          {tester && !goingOn && !saved && (
+            <Button
+              variant="outline"
               onClick={actions.runAgain}
-              title="Starts the same test again: same settings, prompts, endpoint and model as this run."
+              title="Starts the same test again: same settings, prompts, endpoints, models, pauses and tasks."
             >
               Run again
-            </button>
+            </Button>
           )}
           {tester && (
-            <button
+            <Button
+              variant="outline"
               onClick={actions.clone}
-              title="Opens the New run window with this run's settings (its whole set), to change before starting."
+              title="Opens the New run window with the settings of this test, to change before starting."
             >
               Clone
-            </button>
+            </Button>
           )}
-          {tester && <button onClick={actions.rename}>Rename</button>}
-          {tester && <button onClick={actions.editNotes}>Notes</button>}
-          {tester && run.status === "paused" && (
-            <button
-              className="primary"
+          {tester && (
+            <Button variant="outline" onClick={actions.rename}>
+              Rename
+            </Button>
+          )}
+          {tester && (
+            <Button variant="outline" onClick={actions.editNotes}>
+              Notes
+            </Button>
+          )}
+          {tester && paused?.status === "paused" && (
+            <Button
               onClick={actions.continueSet}
-              title={run.paused_until ? `Waits for Continue until ${fmtDate(run.paused_until)}` : undefined}
+              title={paused.paused_until ? `Waits for Continue until ${fmtDate(paused.paused_until)}` : undefined}
             >
               Continue
-            </button>
+            </Button>
           )}
-          {tester && active && (
-            <button className="danger" onClick={actions.cancel}>
-              Cancel run
-            </button>
-          )}
-          {!saved && <DownloadMenu url={exportUrl} />}
-          {!saved && (
-            <a
-              className="btn primary"
-              href={exportUrl("format=pdf")}
-              title="Report with all results, charts and the command, to share or print"
+          {tester && goingOn && (
+            <Button
+              variant="danger"
+              onClick={actions.cancel}
+              title={set ? "Cancels every run of this test that has not finished. Finished runs are kept." : undefined}
             >
-              PDF report
-            </a>
+              {set ? "Cancel test" : "Cancel run"}
+            </Button>
           )}
-          {can(user, "admin") && !active && (
-            <button className="danger" onClick={actions.remove}>
+          {!saved && (
+            <DownloadMenu
+              url={exportUrl}
+              serverReason={noServer}
+              timelineReason={hasReadings ? "" : "No readings over time were kept."}
+            />
+          )}
+          {!saved && (
+            <Button asChild>
+              <a
+                href={exportUrl("format=pdf")}
+                title="Report with all results, charts and the command, to share or print"
+              >
+                PDF report
+              </a>
+            </Button>
+          )}
+          {can(user, "admin") && !goingOn && (
+            <Button variant="danger" onClick={actions.remove}>
               Delete
-            </button>
+            </Button>
           )}
         </div>
       </div>
       <RunFacts run={run} serverSetup={serverSetup} />
     </div>
   );
+}
+
+/** The dot of the pause before this run (the same rules as its text, pauseStatus). */
+function pauseDot(waiter: SetMember): StatusColour {
+  if (waiter.status === "paused") return "waiting";
+  if (waiter.pause_end) return waiter.pause_end.endsWith("continued") ? "good" : "bad";
+  if (waiter.paused_at) return waiter.started_at || waiter.status === "queued" ? "good" : STATUS_COLOUR[waiter.status];
+  // Not reached: still to come, stopped before it, or skipped.
+  return waiter.started_at ? "none" : STATUS_COLOUR[waiter.status];
+}
+
+/** A status as a coloured dot; its text is in the hover title and for screen readers. */
+function StatusDot({ colour = "none", label }: { colour?: StatusColour; label: string }) {
+  return <span className={"status-dot " + colour} role="img" title={label} aria-label={label} />;
 }
 
 /** A run of a set: switch between its runs, or see them all on the Compare page. */
@@ -874,9 +1013,7 @@ function SetTabs({
               }}
             >
               <TaskIcon kind="endpoint" /> {member.variant}
-              {!["completed", "paused"].includes(member.status) && (
-                <span className="muted small fw-400"> · {statusLabel(member.status)}</span>
-              )}
+              <StatusDot colour={STATUS_COLOUR[member.status]} label={statusLabel(member.status)} />
             </button>
             {member.pause_after && next && (
               // A small tab of its own; its panel has the times and Continue.
@@ -888,21 +1025,37 @@ function SetTabs({
                 title="Where the set waits for Continue"
               >
                 <TaskIcon kind="pause" /> {member.pause_name || "Pause"}
+                <StatusDot colour={pauseDot(next)} label={pauseStatus(next)} />
               </button>
             )}
           </Fragment>
         );
       })}
-      <button
+      <Button
+        variant="outline"
         role="tab"
         aria-selected={false}
         onClick={() => navigate(`/compare?ids=${group.map((member) => member.id).join(",")}`)}
         title="All runs of this set on the Compare page"
       >
         All side by side →
-      </button>
+      </Button>
     </div>
   );
+}
+
+/** Under the tabs of a set: when the open run or pause started and ended, and how long it took. */
+function TabTimes({ run, pauseTab }: { run: Run; pauseTab: number | null }) {
+  const waiter = run.group?.find((member) => member.id === pauseTab);
+  const start = waiter ? waiter.paused_at : run.started_at;
+  const end = waiter ? waiter.pause_ended_at : run.finished_at;
+  const going = waiter ? waiter.status === "paused" : run.status === "running";
+  let text: string;
+  if (!start) text = waiter ? "Not reached" : "Not started";
+  else if (going) text = `${fmtDate(start)} - now · ${fmtDurationWords(start, null)} so far`;
+  else if (end) text = `${fmtDate(start)} - ${fmtDate(end)} · Took ${fmtDurationWords(start, end)}`;
+  else text = `${fmtDate(start)} - end time not recorded`; // pauses from before 2026-11-29
+  return <div className="chart-sub tab-times">{text}</div>;
 }
 
 /** Progress bar while the run waits or runs. */
@@ -911,7 +1064,7 @@ function LiveProgress({ run }: { run: Run }) {
   return (
     <div className="card">
       <div className="row justify-between mb-8">
-        <b>{run.live?.text ?? "Waiting in the queue…"}</b>
+        <b>{run.live?.text ?? (run.wait_reason || "Waiting in the queue…")}</b>
         {run.live && (
           <span className="muted">
             stage {run.live.stage} of {run.live.stages}
@@ -1151,6 +1304,7 @@ function RequestResults({
           <LineCard
             info={EXPLAIN.throughput + "\n" + EXPLAIN.std}
             title="Token throughput"
+            goal={HIGHER_IS_BETTER}
             unit="tok/s"
             subtitle="Output tokens per second, all concurrent requests together"
             xKey="concurrency"
@@ -1161,6 +1315,7 @@ function RequestResults({
           <LineCard
             info={EXPLAIN.ttft + "\n" + EXPLAIN.percentiles}
             title="Time to first token"
+            goal={LOWER_IS_BETTER}
             unit="ms"
             subtitle="Wait until the first token arrives"
             xKey="concurrency"
@@ -1234,6 +1389,7 @@ function RequestResults({
           <LineCard
             info={EXPLAIN.latency + "\n" + EXPLAIN.percentiles}
             title="Request latency"
+            goal={LOWER_IS_BETTER}
             unit="ms"
             subtitle="Send to last token"
             xKey="concurrency"
@@ -1249,6 +1405,7 @@ function RequestResults({
           <LineCard
             info={EXPLAIN.stream}
             title="Speed of a single stream"
+            goal={HIGHER_IS_BETTER}
             unit="tok/s"
             subtitle="What one user sees after the first token"
             xKey="concurrency"
@@ -1259,6 +1416,7 @@ function RequestResults({
           <LineCard
             info={EXPLAIN.rps}
             title="Requests per second"
+            goal={HIGHER_IS_BETTER}
             unit="req/s"
             xKey="concurrency"
             xLabel={wording.axis}
@@ -1370,6 +1528,7 @@ function ServerMetrics({
     (sum, stage) => sum + (stage.vllm?.counters?.["vllm:num_preemptions"]?.delta ?? 0),
     0,
   );
+  const restartedAt = levels.filter((level) => level.server_restarted).map((level) => wording.at(level.concurrency));
   let setupNote = `${serverSetup.metrics.length || "all"} metrics, read every ${serverSetup.interval_s}s`;
   if (!serverSetup.enabled) setupNote = "switched off for this suite";
   else if (!hasServer) setupNote = "not available for this endpoint";
@@ -1380,6 +1539,12 @@ function ServerMetrics({
         vLLM server metrics
         <Info text={EXPLAIN.server} /> <span className="muted small">{setupNote}</span>
       </h2>
+      {restartedAt.length > 0 && (
+        <div className="alert warn-box">
+          <b>⚠ The vLLM server restarted during a level</b> ({restartedAt.join(", ")}). Its server numbers there count
+          from the restart, so they cover only part of that level. The request results are not affected.
+        </div>
+      )}
       {hasServer && (
         <>
           <div className="tiles">
@@ -1437,6 +1602,7 @@ function ServerMetrics({
               <LineCard
                 info={EXPLAIN.queue}
                 title="Where the server spends time"
+                goal={LOWER_IS_BETTER}
                 unit="ms"
                 subtitle="Mean per request"
                 xKey="concurrency"
@@ -1451,6 +1617,7 @@ function ServerMetrics({
               <LineCard
                 info="Measured inside the server, so network and HTTP time are not included."
                 title="Server request times"
+                goal={LOWER_IS_BETTER}
                 unit="ms"
                 subtitle="Mean per request"
                 xKey="concurrency"
@@ -1464,6 +1631,7 @@ function ServerMetrics({
               <LineCard
                 info="Tokens per second as the server counted them."
                 title="Server token rate"
+                goal={HIGHER_IS_BETTER}
                 unit="tok/s"
                 xKey="concurrency"
                 xLabel={wording.axis}
@@ -1476,6 +1644,7 @@ function ServerMetrics({
               <LineCard
                 info="Average number of requests the server was working on (running) or had queued (waiting) during each stage."
                 title="Requests on the server"
+                goal={WAITING_GOAL}
                 unit="requests"
                 subtitle="Average during each stage"
                 xKey="concurrency"
@@ -1489,6 +1658,7 @@ function ServerMetrics({
               <LineCard
                 info={EXPLAIN.itl}
                 title="Time between tokens (server)"
+                goal={LOWER_IS_BETTER}
                 unit="ms"
                 subtitle="Mean"
                 xKey="concurrency"
@@ -1501,6 +1671,7 @@ function ServerMetrics({
                 <LineCard
                   info={CACHE_HIT_INFO}
                   title="Prefix-cache hit rate"
+                  goal={HIGHER_IS_BETTER}
                   unit="%"
                   subtitle="Prompt tokens found in the cache"
                   xKey="concurrency"
@@ -1513,6 +1684,7 @@ function ServerMetrics({
               <LineCard
                 info={EXPLAIN.kv}
                 title="Max KV cache use"
+                goal={LOWER_IS_BETTER}
                 unit="%"
                 xKey="concurrency"
                 xLabel={wording.axis}
@@ -1572,6 +1744,7 @@ function ServerOverTime({ timeline }: { timeline: ChartRow[] }) {
           {...overTime}
           info={"Running: requests the server is working on.\nWaiting: requests queued because the server is full."}
           title="Requests on the server"
+          goal={WAITING_GOAL}
           unit="requests"
           decimals={0}
           series={[
@@ -1583,6 +1756,7 @@ function ServerOverTime({ timeline }: { timeline: ChartRow[] }) {
           {...overTime}
           info={EXPLAIN.kv}
           title="KV cache use"
+          goal={LOWER_IS_BETTER}
           unit="%"
           series={[{ key: "kv", label: "KV cache" }]}
         />
@@ -1590,6 +1764,7 @@ function ServerOverTime({ timeline }: { timeline: ChartRow[] }) {
           {...overTime}
           info="Output tokens per second between two readings, as the server counted them."
           title="Server token rate"
+          goal={HIGHER_IS_BETTER}
           unit="tok/s"
           series={[{ key: "gen", label: "Output tokens" }]}
         />
@@ -1633,6 +1808,11 @@ function ReproduceSection({ run }: { run: Run }) {
       </summary>
       <div className="stack gap-8 mt-12">
         <div className="muted small">{reproduce.note}</div>
+        {run.system_prompt_note && (
+          <div className="small">
+            <b>System prompt:</b> {run.system_prompt_note}
+          </div>
+        )}
         <CodeBlock title="Command" text={[reproduce.install, reproduce.command].filter(Boolean).join("\n")} />
         {Object.entries(reproduce.files).map(([name, content]) =>
           name === "prompts.jsonl" ? (
@@ -1663,6 +1843,33 @@ function prefixCacheText(config: SuiteConfig): string {
   return `Avoid prefix-cache hits: on (unique tag per request, new tags every ${newTagsEvery})`;
 }
 
+const PROMPT_LINES = 20; // same as -webkit-line-clamp of .prompt-lines
+const PROMPT_PREVIEW_CHARS = 10_000; // more than 20 lines need, so a huge prompt does not slow the page
+
+/** The first lines of the run's prompts, and a download of all of them (a file that Upload files in a prompt
+ * set window reads). */
+function PromptsUsed({ runId, prompts }: { runId: number; prompts: string[] }) {
+  let preview = "";
+  for (const prompt of prompts) {
+    preview += prompt.slice(0, PROMPT_PREVIEW_CHARS) + "\n";
+    if (preview.length > PROMPT_PREVIEW_CHARS) break;
+  }
+  const firstLines = preview.slice(0, PROMPT_PREVIEW_CHARS).split("\n").slice(0, PROMPT_LINES).join("\n").trimEnd();
+  const download = () =>
+    saveTextFile(prompts.map((prompt) => JSON.stringify({ prompt }) + "\n").join(""), `run-${runId}-prompts.jsonl`);
+  return (
+    <div className="stack gap-8">
+      <div className="row gap-8">
+        <Button variant="outline" size="sm" type="button" onClick={download}>
+          Download prompts
+        </Button>
+        <span className="muted small">Shows up to {PROMPT_LINES} lines; the download has every prompt.</span>
+      </div>
+      <div className="prompt-lines">{firstLines}</div>
+    </div>
+  );
+}
+
 /** "Suite settings used for this run": the copy of the suite the run kept. */
 function SuiteSettingsUsed({ run, serverSetup }: { run: Run; serverSetup: ServerMetricsOptions }) {
   const config = run.config!;
@@ -1674,6 +1881,10 @@ function SuiteSettingsUsed({ run, serverSetup }: { run: Run; serverSetup: Server
     <details className="card">
       <summary>Suite settings used for this run</summary>
       <dl className="kv mt-12">
+        <dt>Endpoint / model</dt>
+        <dd>
+          {run.endpoint_name} · {run.model}
+        </dd>
         <dt>Endpoint URL</dt>
         <dd className="mono">{run.endpoint_url}</dd>
         <dt>Engine</dt>
@@ -1708,6 +1919,10 @@ function SuiteSettingsUsed({ run, serverSetup }: { run: Run; serverSetup: Server
         <dd>
           {config.max_tokens} / {config.temperature}
         </dd>
+        <dt>System prompt</dt>
+        <dd title={config.system_prompt ? config.system_prompt.slice(0, 2000) : undefined}>
+          {systemPromptText(config)}
+        </dd>
         <dt>Warm-up requests</dt>
         <dd>{config.warmup_requests}</dd>
         <dt>Prefix cache</dt>
@@ -1722,9 +1937,7 @@ function SuiteSettingsUsed({ run, serverSetup }: { run: Run; serverSetup: Server
         <dd className="mono">{JSON.stringify(config.extra_body)}</dd>
         <dt>Prompts ({config.prompts.length})</dt>
         <dd>
-          {config.prompts.map((prompt, i) => (
-            <div key={i}>{prompt}</div>
-          ))}
+          <PromptsUsed runId={run.id} prompts={config.prompts} />
         </dd>
       </dl>
     </details>
@@ -1733,7 +1946,32 @@ function SuiteSettingsUsed({ run, serverSetup }: { run: Run; serverSetup: Server
 
 // ─── Pause tab of a set ─────────────────────────────────────────────────────
 
-/** Panel of the "Pause" tab of a set: between which runs, when the pause started and ends, and Continue. */
+/** The state of the pause before this run: still waiting, or who or what ended it. */
+function pauseStatus(waiter: SetMember): string {
+  if (waiter.status === "paused") {
+    const note = pauseWaitNote(waiter.paused_until, waiter.pause_when_over, "sentence");
+    return note ? `Waiting for Continue (${note})` : "Waiting for Continue";
+  }
+  if (!waiter.paused_at) return "Not reached";
+  const who = waiter.pause_ended_by || "Someone";
+  switch (waiter.pause_end) {
+    case "continued":
+      return `${who} pressed Continue`;
+    case "cancelled":
+      return `Canceled by ${who}`;
+    case "timer_continued":
+      return "Timer ran out (Continued)";
+    case "timer_cancelled":
+      return "Timer ran out (Canceled)";
+    case "stopped":
+      return "Stopped: an earlier run failed or the agent was removed";
+    default: // it ended before this was recorded
+      if (!waiter.started_at && waiter.status === "cancelled") return "Canceled";
+      return !waiter.started_at && waiter.status === "failed" ? "Stopped" : "Continued";
+  }
+}
+
+/** Panel of the "Pause" tab of a set: its state, when it ends, and Continue (its times are under the tabs). */
 function PausePanel({
   group,
   waiterId,
@@ -1755,33 +1993,26 @@ function PausePanel({
       <h2 className="row gap-8">
         <TaskIcon kind="pause" /> {before.pause_name || "Pause"}
       </h2>
-      <div className="muted">
-        Between “{before.variant}” and “{waiter.variant}”. The set and everything else in the queue wait here until
-        someone presses Continue.
-      </div>
+      {waiting && (
+        <div className="muted">
+          The current run is paused. This run and any run queued on the selected agent will wait.
+        </div>
+      )}
       <dl className="kv">
         <dt>Status</dt>
-        <dd>{waiting ? "Waiting for Continue" : waiter.paused_at ? "Went on" : "Not reached yet"}</dd>
-        {waiter.paused_at && (
-          <>
-            <dt>Pause started</dt>
-            <dd>{fmtDate(waiter.paused_at)}</dd>
-          </>
-        )}
+        <dd>{pauseStatus(waiter)}</dd>
         {waiting && waiter.paused_until && (
           <>
             <dt>Pause ends</dt>
-            <dd>
-              {fmtDate(waiter.paused_until)} · {pauseWaitNote(waiter.paused_until, waiter.pause_when_over)}
-            </dd>
+            <dd>{fmtDate(waiter.paused_until)}</dd>
           </>
         )}
       </dl>
       {waiting && canContinue && (
         <div>
-          <button type="button" className="primary" onClick={() => onContinue(waiter.id)}>
+          <Button type="button" onClick={() => onContinue(waiter.id)}>
             Continue
-          </button>
+          </Button>
         </div>
       )}
     </div>

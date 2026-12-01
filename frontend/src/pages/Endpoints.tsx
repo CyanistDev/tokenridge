@@ -1,9 +1,11 @@
-import { FormEvent, useState } from "react";
-import { api, can } from "../api";
+import { FormEvent, useRef, useState } from "react";
+import { announceEndpointsChanged, api, can } from "../api";
 import { NAME_MAX, TEXT_MAX } from "../constants";
 import { Endpoint, User } from "../types";
 import { useAiPage } from "../ai";
+import { AGENT_TEXT } from "../texts";
 import {
+  AgentSelect,
   CharCount,
   Column,
   DataTable,
@@ -13,8 +15,12 @@ import {
   MassDelete,
   Modal,
   useDialog,
+  useAction,
   useLoad,
 } from "../components";
+import { Button } from "@/components/ui/button";
+
+const PICK_AGENT = "Pick an agent in Check from first: the checks run on an agent";
 
 type TestResult = {
   ok: boolean;
@@ -42,6 +48,56 @@ function Check({ ok, label, detail }: { ok: boolean; label: string; detail: stri
   );
 }
 
+/** Run the three checks; a failed request is shown as a failed test. */
+function runTest(path: string, agentId: number | null, body?: unknown): Promise<TestResult> {
+  return api<TestResult>(path + (agentId === null ? "" : `?agent_id=${agentId}`), "POST", body).catch(
+    (e): TestResult => ({
+      ok: false,
+      models: [],
+      error: e.message,
+      chat_ok: false,
+      chat_ms: null,
+      chat_model: "",
+      chat_reply: "",
+      chat_error: "not tested",
+      metrics_ok: false,
+      metrics_count: 0,
+      metrics_error: "not tested",
+    }),
+  );
+}
+
+/** The three lines of a test. Always three (dashes before a test), so nothing moves when the result comes. */
+function TestLines({ result, metricsUrl }: { result: TestResult | "busy" | undefined; metricsUrl?: string }) {
+  if (!result || result === "busy") {
+    return ["Models", "Chat", "Metrics"].map((label) => (
+      <div key={label} className="check-line">
+        <span className="check-mark muted">–</span>
+        <b>{label}</b> <span className="muted">{result === "busy" ? "testing…" : "not tested"}</span>
+      </div>
+    ));
+  }
+  const chat = result.chat_ok
+    ? `answered in ${result.chat_ms} ms (${result.chat_model}): "${result.chat_reply}"`
+    : result.chat_error;
+  const metricsError = metricsUrl ? `${result.metrics_error} · ${metricsUrl}` : result.metrics_error;
+  return (
+    <>
+      <Check
+        ok={result.ok}
+        label="Models"
+        detail={result.ok ? result.models.join(", ") || "none listed" : result.error}
+      />
+      <Check ok={result.chat_ok} label="Chat" detail={chat} />
+      <Check
+        ok={result.metrics_ok}
+        label="Metrics"
+        detail={result.metrics_ok ? `${result.metrics_count} server metrics` : metricsError}
+      />
+    </>
+  );
+}
+
 const EMPTY = {
   name: "",
   base_url: "",
@@ -54,35 +110,70 @@ const EMPTY = {
   ai_only: false,
 };
 
+/** Scheme, host and port of an address, as the API compares them ("" when it is not an address yet). */
+function serverOf(url: string): string {
+  try {
+    const parts = new URL(url.trim());
+    const port = parts.port || (parts.protocol === "https:" ? "443" : parts.protocol === "http:" ? "80" : "");
+    return `${parts.protocol}//${parts.hostname.toLowerCase()}:${port}`;
+  } catch {
+    return "";
+  }
+}
+
 function EndpointForm({
   endpoint,
+  agentId,
+  setAgentId,
   onClose,
   onSaved,
 }: {
   endpoint: Endpoint | null;
+  /** The agent the Test button checks from (shared with "Check from" on the page). */
+  agentId: number | null;
+  setAgentId: (id: number | null) => void;
   onClose: () => void;
   onSaved: () => void;
 }) {
   const [form, setForm] = useState(endpoint ? { ...endpoint, api_key: "" } : EMPTY);
-  const [error, setError] = useState("");
-  const set = (key: string, value: unknown) => setForm({ ...form, [key]: value });
+  const action = useAction();
+  const [result, setResult] = useState<TestResult | "busy">();
+  const testNumber = useRef(0); // a test of older values must not show its result
+  const clearResult = () => {
+    testNumber.current += 1;
+    setResult(undefined);
+  };
+  const set = (key: string, value: unknown) => {
+    setForm({ ...form, [key]: value });
+    clearResult();
+  };
+  // When editing, an empty key field means "keep the stored key".
+  const apiKey = endpoint && !form.api_key ? null : form.api_key;
+  // A stored key only goes to the server it was saved for (the API refuses it for another one).
+  const keyNeeded = !!endpoint?.has_api_key && !form.api_key && serverOf(form.base_url) !== serverOf(endpoint.base_url);
+
+  async function test() {
+    const number = ++testNumber.current;
+    const { base_url, metrics_url, model, tls_verify } = form;
+    setResult("busy");
+    const body = { base_url, metrics_url, model, tls_verify, api_key: apiKey, endpoint_id: endpoint?.id ?? null };
+    const answer = await runTest("/endpoints/test", agentId, body);
+    if (number === testNumber.current) setResult(answer);
+  }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    // When editing, an empty key field means "keep the stored key".
-    const body = { ...form, api_key: endpoint && !form.api_key ? null : form.api_key };
-    try {
-      await api(endpoint ? `/endpoints/${endpoint.id}` : "/endpoints", endpoint ? "PUT" : "POST", body);
-      onSaved();
-    } catch (e) {
-      setError((e as Error).message);
-    }
+    const body = { ...form, api_key: apiKey };
+    const ok = await action.run(() =>
+      api(endpoint ? `/endpoints/${endpoint.id}` : "/endpoints", endpoint ? "PUT" : "POST", body),
+    );
+    if (ok) onSaved();
   }
 
   return (
     <Modal title={endpoint ? "Edit endpoint" : "Add endpoint"} onClose={onClose}>
       <form onSubmit={submit} className="stack">
-        <ErrorBox error={error} />
+        <ErrorBox error={action.error} />
         <div className="form-grid">
           <Field label="Name" hint={<CharCount value={form.name} max={NAME_MAX} />}>
             <input
@@ -96,7 +187,7 @@ function EndpointForm({
           <Field
             label="Model name"
             info={
-              "The model name the server expects in requests. Save, then press Test on the list to see which names the server offers.\nTo test another model on the same server, add it as its own endpoint."
+              "The model name the server expects in requests. Press Test below to see which names the server offers.\nTo test another model on the same server, add it as its own endpoint."
             }
           >
             <input value={form.model} onChange={(e) => set("model", e.target.value)} placeholder="qwen3-0.6b" />
@@ -110,7 +201,7 @@ function EndpointForm({
             <input
               value={form.base_url}
               onChange={(e) => set("base_url", e.target.value)}
-              placeholder="http://host.docker.internal:8000/v1"
+              placeholder="http://vllm-endpoint.com:8000/v1"
               required
             />
           </Field>
@@ -118,7 +209,11 @@ function EndpointForm({
             label="API key"
             info="Sent as a Bearer token with every request. It is stored in the app's database and never shown again."
             hint={
-              endpoint?.has_api_key ? "A key is stored. Leave empty to keep it." : "Optional. Sent as a Bearer token."
+              keyNeeded
+                ? "The address now points to another server: type the key again."
+                : endpoint?.has_api_key
+                  ? "A key is stored. Leave empty to keep it."
+                  : "Optional. Sent as a Bearer token."
             }
             full
           >
@@ -127,6 +222,7 @@ function EndpointForm({
               value={form.api_key}
               onChange={(e) => set("api_key", e.target.value)}
               autoComplete="off"
+              required={keyNeeded}
             />
           </Field>
           <Field
@@ -140,7 +236,7 @@ function EndpointForm({
             <input
               value={form.metrics_url}
               onChange={(e) => set("metrics_url", e.target.value)}
-              placeholder="http://host:8000/metrics"
+              placeholder="http://vllm-endpoint.com:8000/metrics"
             />
           </Field>
           <div className="full stack gap-8">
@@ -187,11 +283,43 @@ function EndpointForm({
             />
           </Field>
         </div>
-        <div className="modal-foot">
-          <button type="button" onClick={onClose}>
+        {result && (
+          <div className="small" role="status">
+            <TestLines result={result} metricsUrl={form.metrics_url} />
+          </div>
+        )}
+        <div className="modal-foot items-center">
+          <span className="small">
+            Check from <Info text={AGENT_TEXT.checkFrom} />
+          </span>
+          <AgentSelect
+            value={agentId}
+            onChange={(id) => {
+              setAgentId(id);
+              if (id !== agentId) clearResult();
+            }}
+            ariaLabel="Check from agent"
+            required={false}
+            compact
+          />
+          <Button
+            variant="outline"
+            type="button"
+            className="ml-auto"
+            onClick={test}
+            disabled={agentId === null || !form.base_url.trim() || result === "busy"}
+            title={
+              agentId === null
+                ? PICK_AGENT
+                : "Check these values without saving: model list, a tiny chat completion, and the metrics page"
+            }
+          >
+            {result === "busy" ? "Testing…" : "Test"}
+          </Button>
+          <Button variant="outline" type="button" onClick={onClose}>
             Cancel
-          </button>
-          <button className="primary">Save</button>
+          </Button>
+          <Button>Save</Button>
         </div>
       </form>
     </Modal>
@@ -203,26 +331,19 @@ export function EndpointsPage({ user }: { user: User }) {
   const dialog = useDialog();
   const [editing, setEditing] = useState<Endpoint | null | "new">(null);
   useAiPage("Endpoints");
+  const reloadAll = () => {
+    reload();
+    announceEndpointsChanged();
+  };
   const [tests, setTests] = useState<Record<number, TestResult | "busy">>({});
   const [testingAll, setTestingAll] = useState(false);
+  const [checkAgent, setCheckAgent] = useState<number | null>(null); // checks run on an agent
   const canEdit = can(user, "tester");
   const [ticked, setTicked] = useState<Set<string | number>>(new Set()); // rows ticked for Delete selected
 
   async function test(endpoint: Endpoint) {
     setTests((t) => ({ ...t, [endpoint.id]: "busy" }));
-    const result = await api<TestResult>(`/endpoints/${endpoint.id}/test`, "POST").catch((e): TestResult => ({
-      ok: false,
-      models: [],
-      error: e.message,
-      chat_ok: false,
-      chat_ms: null,
-      chat_model: "",
-      chat_reply: "",
-      chat_error: "not tested",
-      metrics_ok: false,
-      metrics_count: 0,
-      metrics_error: "not tested",
-    }));
+    const result = await runTest(`/endpoints/${endpoint.id}/test`, checkAgent);
     setTests((t) => ({ ...t, [endpoint.id]: result }));
   }
 
@@ -244,7 +365,7 @@ export function EndpointsPage({ user }: { user: User }) {
     });
     if (!yes) return;
     await api(`/endpoints/${endpoint.id}`, "DELETE").catch((e) => setError(e.message));
-    reload();
+    reloadAll();
   }
 
   /** "http", "verified" or "not verified": shown, sorted and filtered the same way. */
@@ -333,44 +454,9 @@ export function EndpointsPage({ user }: { user: User }) {
       value: testText,
       className: "test-col",
       render: (e) => {
-        const result = tests[e.id];
-        // Always three lines (dashes before a test), so the row keeps its height.
         return (
           <div className="small">
-            {result && result !== "busy" ? (
-              <>
-                <Check
-                  ok={result.ok}
-                  label="Models"
-                  detail={result.ok ? result.models.join(", ") || "none listed" : result.error}
-                />
-                <Check
-                  ok={result.chat_ok}
-                  label="Chat"
-                  detail={
-                    result.chat_ok
-                      ? `answered in ${result.chat_ms} ms (${result.chat_model}): "${result.chat_reply}"`
-                      : result.chat_error
-                  }
-                />
-                <Check
-                  ok={result.metrics_ok}
-                  label="Metrics"
-                  detail={
-                    result.metrics_ok
-                      ? `${result.metrics_count} server metrics`
-                      : `${result.metrics_error} · ${e.effective_metrics_url}`
-                  }
-                />
-              </>
-            ) : (
-              ["Models", "Chat", "Metrics"].map((label) => (
-                <div key={label} className="check-line">
-                  <span className="check-mark muted">–</span>
-                  <b>{label}</b> <span className="muted">{result === "busy" ? "testing…" : "not tested"}</span>
-                </div>
-              ))
-            )}
+            <TestLines result={tests[e.id]} metricsUrl={e.effective_metrics_url} />
           </div>
         );
       },
@@ -383,12 +469,25 @@ export function EndpointsPage({ user }: { user: User }) {
       noSort: true,
       render: (e) => (
         <div className="row justify-end">
-          {canEdit && <button onClick={() => test(e)}>Test</button>}
-          {canEdit && <button onClick={() => setEditing(e)}>Edit</button>}
+          {canEdit && (
+            <Button
+              variant="outline"
+              onClick={() => test(e)}
+              disabled={checkAgent === null}
+              title={checkAgent === null ? PICK_AGENT : undefined}
+            >
+              Test
+            </Button>
+          )}
+          {canEdit && (
+            <Button variant="outline" onClick={() => setEditing(e)}>
+              Edit
+            </Button>
+          )}
           {can(user, "admin") && (
-            <button className="danger" onClick={() => remove(e)}>
+            <Button variant="danger" onClick={() => remove(e)}>
               Delete
-            </button>
+            </Button>
           )}
         </div>
       ),
@@ -404,14 +503,27 @@ export function EndpointsPage({ user }: { user: User }) {
         </div>
         <div className="row">
           {canEdit && (data?.length ?? 0) > 0 && (
-            <button
+            <div className="row gap-6" title="The agent that runs the connection tests">
+              <span className="small">
+                Check from <Info text={AGENT_TEXT.checkFrom} />
+              </span>
+              <AgentSelect value={checkAgent} onChange={setCheckAgent} ariaLabel="Check from agent" compact />
+            </div>
+          )}
+          {canEdit && (data?.length ?? 0) > 0 && (
+            <Button
+              variant="outline"
               className="fixed-width-btn"
               onClick={testAll}
-              disabled={testingAll}
-              title="Check every endpoint: model list, a tiny chat completion, and the metrics page"
+              disabled={testingAll || checkAgent === null}
+              title={
+                checkAgent === null
+                  ? PICK_AGENT
+                  : "Check every endpoint: model list, a tiny chat completion, and the metrics page"
+              }
             >
               {testingAll ? "Testing all…" : "Test all endpoints"}
-            </button>
+            </Button>
           )}
           {can(user, "admin") && (data?.length ?? 0) > 0 && (
             <MassDelete
@@ -422,15 +534,11 @@ export function EndpointsPage({ user }: { user: User }) {
               remove={(id) => api(`/endpoints/${id}`, "DELETE")}
               onDone={() => {
                 setTicked(new Set());
-                reload();
+                reloadAll();
               }}
             />
           )}
-          {canEdit && (
-            <button className="primary" onClick={() => setEditing("new")}>
-              Add endpoint
-            </button>
-          )}
+          {canEdit && <Button onClick={() => setEditing("new")}>Add endpoint</Button>}
         </div>
       </div>
       {/* Always present, so the table never moves down when the first result arrives. */}
@@ -459,10 +567,12 @@ export function EndpointsPage({ user }: { user: User }) {
       {editing && (
         <EndpointForm
           endpoint={editing === "new" ? null : editing}
+          agentId={checkAgent}
+          setAgentId={setCheckAgent}
           onClose={() => setEditing(null)}
           onSaved={() => {
             setEditing(null);
-            reload();
+            reloadAll();
           }}
         />
       )}

@@ -3,7 +3,7 @@
 /** Longest run, suite and endpoint name (the server refuses longer ones); lists and charts are laid out for it. */
 export const NAME_MAX = 50;
 
-/** The optional label of one endpoint line in the New run window (owner: stays 30). */
+/** The optional label of one endpoint line in the New run window. */
 export const LABEL_MAX = 30;
 
 /** Longest notes or description (the API refuses more). The boxes show a live count, like the names. */

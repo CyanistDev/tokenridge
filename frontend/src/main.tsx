@@ -1,11 +1,11 @@
 import { FormEvent, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { BrowserRouter, NavLink, Navigate, Route, Routes } from "react-router-dom";
+import { BrowserRouter, NavLink, Navigate, Route, Routes } from "react-router";
 import { api, basicHeader, can } from "./api";
 import { DOCS_URL } from "./constants";
 import { User } from "./types";
-import { ErrorBox, Field } from "./components";
+import { ErrorBox, Field, useDialog } from "./components";
 import { ComparePage } from "./pages/Compare";
 import { EndpointsPage } from "./pages/Endpoints";
 import { PlannedPage } from "./pages/Planned";
@@ -18,15 +18,26 @@ import { AboutPage } from "./pages/About";
 import { AiPanel, SparkIcon } from "./components/AiPanel";
 import { toggleAi, useAi } from "./ai";
 import "./styles.css";
+import {
+  Activity,
+  CalendarClock,
+  Info as InfoIcon,
+  ListChecks,
+  LogOut,
+  MonitorSmartphone,
+  Monitor,
+  Moon,
+  Server,
+  Settings as SettingsIcon,
+  Sun,
+  Users,
+  type LucideIcon,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
 
 type Theme = "system" | "light" | "dark";
 const THEME_NAMES: Record<Theme, string> = { system: "Auto theme", light: "Light theme", dark: "Dark theme" };
-const THEME_ICONS: Record<Theme, string> = {
-  system: "M4 5h16v11H4zM9 20h6M12 16v4", // screen
-  light:
-    "M12 4v2M12 18v2M4 12h2M18 12h2M6.3 6.3l1.4 1.4M16.3 16.3l1.4 1.4M6.3 17.7l1.4-1.4M16.3 7.7l1.4-1.4M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z", // sun
-  dark: "M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z", // moon
-};
+const THEME_ICONS: Record<Theme, LucideIcon> = { system: Monitor, light: Sun, dark: Moon };
 const ROLE_NAMES: Record<string, string> = { none: "No access", reader: "Reader", tester: "Tester", admin: "Admin" };
 
 /** "Alice Test" -> "AT", "admin" -> "AD". */
@@ -35,38 +46,32 @@ function initials(name: string): string {
   return (parts.length > 1 ? parts[0][0] + parts[parts.length - 1][0] : name.slice(0, 2)).toUpperCase();
 }
 
-function Icon({ d }: { d: string }) {
-  return (
-    <svg
-      width="18"
-      height="18"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.8"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d={d} />
-    </svg>
-  );
-}
-
 function Logo() {
   return (
     <div className="brand">
-      <img className="brand-mark" src="/icon.png" alt="" width={30} height={30} />
+      <img className="brand-mark" src="/logo-96.png" alt="" width={30} height={30} />
       TokenRidge
     </div>
   );
 }
 
+const SSO_ERRORS: Record<string, string> = {
+  unreachable: "Could not reach the SSO provider. Try again later, or ask an admin to check Settings -> SSO.",
+  denied: "The SSO provider did not sign you in. Try again, or ask an admin.",
+  name_taken: "Your SSO username is already used by a local account. Ask an admin to rename or delete that account.",
+  failed: "SSO sign-in failed. Try again, or ask an admin to look at the app log.",
+};
+
+function ssoErrorText(code: string | null): string {
+  if (code === null) return "";
+  return SSO_ERRORS[code] ?? SSO_ERRORS.failed;
+}
+
 function LoginPage({ onLogin }: { onLogin: (user: User) => void }) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
-  // An SSO error comes back in the address as ?sso_error=...
-  const [error, setError] = useState(() => new URLSearchParams(window.location.search).get("sso_error") ?? "");
+  // An SSO error comes back in the address as ?sso_error=<code>; only our own texts are shown.
+  const [error, setError] = useState(() => ssoErrorText(new URLSearchParams(window.location.search).get("sso_error")));
   const [busy, setBusy] = useState(false);
   const [providers, setProviders] = useState<{ sso: boolean; sso_label: string } | null>(null);
   useEffect(() => {
@@ -114,17 +119,17 @@ function LoginPage({ onLogin }: { onLogin: (user: User) => void }) {
             required
           />
         </Field>
-        <button className="primary justify-center" disabled={busy}>
+        <Button className="justify-center" disabled={busy}>
           {busy ? "Signing in…" : "Sign in"}
-        </button>
+        </Button>
         {providers?.sso && (
           <>
             <div className="divider">
               <span>or</span>
             </div>
-            <a className="btn justify-center" href="/api/auth/sso/login">
-              {providers.sso_label}
-            </a>
+            <Button asChild variant="outline" className="justify-center text-foreground">
+              <a href="/api/auth/sso/login">{providers.sso_label}</a>
+            </Button>
           </>
         )}
       </form>
@@ -135,6 +140,7 @@ function LoginPage({ onLogin }: { onLogin: (user: User) => void }) {
 function App() {
   const [user, setUser] = useState<User | null>(null);
   const ai = useAi();
+  const dialog = useDialog();
   const [checked, setChecked] = useState(false);
 
   useEffect(() => {
@@ -167,6 +173,16 @@ function App() {
         else setUser(null);
       })
       .catch(() => setUser(null));
+  async function signOutEverywhere() {
+    const yes = await dialog.confirm({
+      title: "Sign out everywhere?",
+      message:
+        "Every other browser and device where you are signed in is signed out (for example a computer you forgot to sign out of). You stay signed in here.",
+      confirmLabel: "Sign out everywhere",
+    });
+    if (!yes) return;
+    await api("/auth/sign-out-everywhere", "POST").catch(() => setUser(null));
+  }
   if (user.role === "none") {
     // Signed in (usually by SSO) but not in any group with a permission yet.
     return (
@@ -180,15 +196,19 @@ function App() {
             An admin has to add you to a group, or give you a role on the Access page.
             {user.source === "sso" && " If your company groups change, sign out and in again."}
           </div>
-          <button onClick={logout}>Sign out</button>
+          <Button variant="outline" onClick={logout}>
+            Sign out
+          </Button>
         </div>
       </div>
     );
   }
   const link = ({ isActive }: { isActive: boolean }) => "nav-link" + (isActive ? " active" : "");
+  const ThemeIcon = THEME_ICONS[theme];
 
   return (
     <div className={"shell" + (ai.open ? " ai-open" : "")}>
+      {dialog.node}
       <nav className="sidebar">
         <div className="brand-row">
           <Logo />
@@ -204,36 +224,38 @@ function App() {
           title="Open or close the AI assistant on the right"
         >
           <SparkIcon size={14} />
-          Open AI assistant
+          AI assistant
         </button>
         <hr className="nav-divider" />
+        <div className="nav-group-label">Benchmarks</div>
         <NavLink to="/runs" className={link}>
-          <Icon d="M4 19V5m0 14h16M8 15l3-4 3 2 4-6" />
+          <Activity />
           Runs
         </NavLink>
         <NavLink to="/planned" className={link}>
-          <Icon d="M7 3v3M17 3v3M4 9h16M5 5h14a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM12 12.5v3l2 1.2" />
+          <CalendarClock />
           Planned
         </NavLink>
         <NavLink to="/suites" className={link}>
-          <Icon d="M9 5h10M9 12h10M9 19h10M4.5 5h.01M4.5 12h.01M4.5 19h.01" />
+          <ListChecks />
           Test suites
         </NavLink>
         <NavLink to="/endpoints" className={link}>
-          <Icon d="M4 6h16v5H4zM4 13h16v5H4zM7.5 8.5h.01M7.5 15.5h.01" />
+          <Server />
           Endpoints
         </NavLink>
         {can(user, "admin") && (
-          <NavLink to="/access" className={link}>
-            <Icon d="M16 19v-1a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v1M9.5 10a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM21 19v-1a4 4 0 0 0-3-3.9M15 4.1a3 3 0 0 1 0 5.8" />
-            Access
-          </NavLink>
-        )}
-        {can(user, "admin") && (
-          <NavLink to="/settings" className={link}>
-            <Icon d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6zM9.5 12l2 2 3.5-4" />
-            Settings
-          </NavLink>
+          <>
+            <div className="nav-group-label">Admin</div>
+            <NavLink to="/access" className={link}>
+              <Users />
+              Access
+            </NavLink>
+            <NavLink to="/settings" className={link}>
+              <SettingsIcon />
+              Settings
+            </NavLink>
+          </>
         )}
         <div className="sidebar-foot">
           {/* Who is signed in: initials, name, permission and how they signed in. */}
@@ -257,16 +279,24 @@ function App() {
               onClick={cycleTheme}
               title="Switch between automatic (follows your system), light and dark"
             >
-              <Icon d={THEME_ICONS[theme]} />
+              <ThemeIcon />
               {THEME_NAMES[theme]}
             </button>
             <NavLink to="/about" className="foot-btn" title="Who made TokenRidge, version and licence">
-              <Icon d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v5M12 8h.01" />
+              <InfoIcon />
               About
             </NavLink>
             <button className="foot-btn" onClick={logout} title="Sign out of TokenRidge">
-              <Icon d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l5-5-5-5M15 12H4" />
+              <LogOut />
               Sign out
+            </button>
+            <button
+              className="foot-btn"
+              onClick={signOutEverywhere}
+              title="Sign out every other browser and device; you stay signed in here"
+            >
+              <MonitorSmartphone />
+              Sign out everywhere
             </button>
           </div>
         </div>

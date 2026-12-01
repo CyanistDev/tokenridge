@@ -2,7 +2,8 @@
 // - "Endpoints" with its "+ Add endpoint…" dropdown: each endpoint added is one run. The same endpoint
 //   can be added several times; its ⚙ opens the name and kwargs (request fields), e.g. thinking off and on.
 //   Tasks are moved by dragging the ☰ handle on the left (dnd-kit; keyboard: Space, ↑ / ↓, Space).
-// - "Other tasks" with its "+ Add task…" dropdown: for now only "Pause" (the set waits for Continue).
+// - "Other tasks" with its "+ Add task…" dropdown: "Pause" (the set waits for Continue), kubectl, helm,
+//   curl and bash tasks (see ToolTaskPanel).
 // - "Tasks": everything added, in the order it runs. Every task can be turned off, moved, set up (⚙)
 //   and deleted with small icon buttons (their text is the hover title).
 import { ReactNode } from "react";
@@ -26,26 +27,76 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import { api } from "../api";
 import { LABEL_MAX } from "../constants";
-import { Endpoint, PauseSettings, RunEntry } from "../types";
+import { REQUEST_FIELDS_WARNING, TASK_LIMIT_TEXT, TOOL_TASK_TEXT } from "../texts";
+import { Endpoint, PauseSettings, RunEntry, ToolName, ToolTask } from "../types";
 import { CharCount, NumberInput } from "./FormFields";
 import { CopyButton } from "./CommandText";
 import { Info } from "./Info";
 import { SearchSelect } from "./SearchSelect";
+import { isKubectlApply, ToolTaskPanel } from "./ToolTaskPanel";
 import { useLoad } from "./useLoad";
 
+const TOOLS: ToolName[] = ["kubectl", "helm", "curl", "bash"];
+const isTool = (kind: string): kind is ToolName => (TOOLS as string[]).includes(kind);
+const TOOL_DETAIL: Record<ToolName, string> = {
+  kubectl: "e.g. restart a deployment or apply YAML",
+  helm: "e.g. upgrade a release with other values",
+  curl: "call an http(s) address",
+  bash: "run a script on the agent (see the warning)",
+};
+
 /** One task being edited. kind "endpoint" = one run (kwargs stay text until the form is sent);
- *  kind "pause" = the set waits for Continue here, at most `minutes`. enabled = off tasks are skipped. */
+ *  kind "pause" = the set waits for Continue here, at most `minutes`; kind "kubectl" / "helm" / "curl" =
+ *  the agent runs that command (time limit `minutes`). enabled = off tasks are skipped. */
 export type EntryRow = {
   key: number;
-  kind: "endpoint" | "pause";
+  kind: "endpoint" | "pause" | ToolName;
   enabled: boolean;
   open: boolean;
   endpointId: number;
   name: string;
   fields: string; // endpoint tasks
-  minutes?: number; // pause tasks: the wait for Continue
-  continueOnFailure?: boolean; // endpoint tasks: the set goes on if this run fails
+  minutes?: number; // pause tasks: the wait for Continue; tool tasks: the time limit (not set = the default)
+  continueOnFailure?: boolean; // endpoint and tool tasks: the set goes on if it fails
+  giveUp?: number; // endpoint tasks: minutes to keep trying the endpoint; not set = the default
+  line?: string; // tool tasks: the command line after the tool's name
+  kubeconfigId?: number | null; // kubectl, helm
+  values?: string; // helm
+  skipCert?: boolean; // curl
 };
+
+/** A tool task of the API as a row of the list (Clone). */
+function toolRow(task: ToolTask): EntryRow {
+  return {
+    key: nextKey++,
+    kind: task.tool,
+    enabled: true,
+    open: false,
+    endpointId: 0,
+    name: task.name ?? "",
+    fields: "",
+    minutes: task.minutes ?? undefined,
+    continueOnFailure: task.continue_on_failure,
+    line: task.line,
+    kubeconfigId: task.kubeconfig_id,
+    values: task.values,
+    skipCert: task.skip_cert_check,
+  };
+}
+
+/** A tool row as the API wants it. */
+function toolTask(row: EntryRow & { kind: ToolName }, name: string): ToolTask {
+  return {
+    tool: row.kind,
+    line: (row.line ?? "").trim(),
+    kubeconfig_id: row.kind === "curl" ? null : (row.kubeconfigId ?? null), // bash: optional
+    values: row.kind === "helm" || isKubectlApply(row) ? (row.values ?? "") : "",
+    minutes: row.minutes ?? null,
+    skip_cert_check: row.kind === "curl" && !!row.skipCert,
+    continue_on_failure: !!row.continueOnFailure,
+    name,
+  };
+}
 
 /** Examples shown in the kwargs panel, to look at and copy. */
 const EXAMPLES = [
@@ -58,12 +109,16 @@ const EXAMPLES = [
 ];
 
 export const MAX_ENTRIES = 8; // endpoint tasks (Compare shows up to 8 runs)
-const MAX_OTHER_TASKS = 7; // pauses: at most one between two of the 8 runs
+const MAX_OTHER_TASKS = 20; // pauses (at most one between two runs) and kubectl / helm / curl tasks
+const PAUSE_MINUTES_MAX = 100000; // with no longest custom task time (the API's limit)
 let nextKey = 1;
 
-/** The other way round, for Clone: entries of a run set -> tasks (each run, and its pause after it). */
+/** The other way round, for Clone: entries of a run set -> tasks (the tool tasks before each run, the
+ *  run, the tool tasks after it, then its pause). */
 export function entriesToRows(entries: RunEntry[]): EntryRow[] {
   return entries.flatMap((entry, index) => {
+    const before = (entry.tasks_before ?? []).map(toolRow);
+    const after = (entry.tasks_after ?? []).map(toolRow);
     const fields = entry.fields && Object.keys(entry.fields).length ? JSON.stringify(entry.fields) : "";
     const run: EntryRow = {
       key: nextKey++,
@@ -74,9 +129,10 @@ export function entriesToRows(entries: RunEntry[]): EntryRow[] {
       name: entry.name,
       fields,
       continueOnFailure: !!entry.continue_on_failure,
+      giveUp: entry.give_up_minutes ?? undefined,
     };
     const last = index === entries.length - 1;
-    if (!entry.pause_after || last) return [run];
+    if (!entry.pause_after || last) return [...before, run, ...after];
     const pause: EntryRow = {
       key: nextKey++,
       kind: "pause",
@@ -87,15 +143,16 @@ export function entriesToRows(entries: RunEntry[]): EntryRow[] {
       fields: "",
       minutes: entry.pause_minutes ?? undefined,
     };
-    return [run, pause];
+    return [...before, run, ...after, pause];
   });
 }
 
 /** The name a task starts with when its ⚙ is opened (prefilled, editable):
- *  the endpoint's name (cut to the label length), or "Pause". Left as it is, it counts as no name,
- *  so the run keeps its automatic label (endpoint and kwargs). */
+ *  the endpoint's name (cut to the label length), "Pause", or the tool's name. Left as it is, it
+ *  counts as no name, so the run keeps its automatic label (endpoint and kwargs). */
 export function defaultTaskName(row: EntryRow, endpoints: Endpoint[]): string {
   if (row.kind === "pause") return "Pause";
+  if (isTool(row.kind)) return row.kind;
   return (endpoints.find((e) => e.id === row.endpointId)?.name ?? "").slice(0, LABEL_MAX);
 }
 /** The task's own name, or "" when it is empty or still the prefilled one. */
@@ -107,7 +164,8 @@ const ownName = (row: EntryRow, endpoints: Endpoint[]) => {
 /** Why a pause cannot work where it is (it is then skipped), or "" when it is fine.
  *  A pause needs a run before it and a run after it, and only one pause between two runs. */
 export function pauseProblem(rows: EntryRow[], key: number): string {
-  const active = rows.filter((r) => r.enabled);
+  // Tool tasks between them do not count: they run with the run before or after the pause.
+  const active = rows.filter((r) => r.enabled && !isTool(r.kind));
   const index = active.findIndex((r) => r.key === key);
   if (index < 0) return "";
   const before = active[index - 1];
@@ -117,16 +175,39 @@ export function pauseProblem(rows: EntryRow[], key: number): string {
   return "";
 }
 
+/** Why a tool task cannot be sent as it is, or "". */
+function toolProblem(row: EntryRow, title: string): string {
+  if (!(row.line ?? "").trim()) return `Write the ${row.kind === "bash" ? "script" : "command"} of "${title}".`;
+  if ((row.kind === "kubectl" || row.kind === "helm") && row.kubeconfigId == null)
+    return `Pick a kubeconfig for "${title}".`;
+  return "";
+}
+
 /** Turn the tasks into entries for the API (one per endpoint task that is on), or return an error text.
- *  A pause becomes "pause after" (with its minutes) on the run before it. */
+ *  A pause becomes "pause after" (with its minutes) on the run before it. A tool task right after a run
+ *  (before any pause) runs after that run; after a pause, or before the first run, it runs before the
+ *  next run. */
 export function parseEntries(rows: EntryRow[], endpoints: Endpoint[]): RunEntry[] | string {
   const entries: RunEntry[] = [];
+  let waiting: ToolTask[] = []; // tool tasks for the next run
+  let afterLastRun = false; // no pause since the last run: tool tasks go after it
   for (const row of rows.filter((r) => r.enabled)) {
+    if (isTool(row.kind)) {
+      const name = ownName(row, endpoints);
+      const problem = toolProblem(row, name || row.kind);
+      if (problem) return problem;
+      const task = toolTask({ ...row, kind: row.kind }, name);
+      if (afterLastRun)
+        entries[entries.length - 1].tasks_after = [...(entries[entries.length - 1].tasks_after ?? []), task];
+      else waiting = [...waiting, task];
+      continue;
+    }
     if (row.kind === "pause") {
       if (!pauseProblem(rows, row.key)) {
         entries[entries.length - 1].pause_after = true;
         entries[entries.length - 1].pause_minutes = row.minutes;
         entries[entries.length - 1].pause_name = ownName(row, endpoints);
+        afterLastRun = false;
       }
       continue;
     }
@@ -144,9 +225,19 @@ export function parseEntries(rows: EntryRow[], endpoints: Endpoint[]): RunEntry[
       name: ownName(row, endpoints),
       fields: fields as Record<string, unknown>,
       continue_on_failure: !!row.continueOnFailure,
+      give_up_minutes: row.giveUp ?? null,
+      tasks_before: waiting,
+      tasks_after: [],
     });
+    waiting = [];
+    afterLastRun = true;
   }
   if (entries.length === 0) return "Add at least one endpoint (and turn it on).";
+  // Tool tasks after a pause at the very end: they run after the last run.
+  if (waiting.length) {
+    const last = entries[entries.length - 1];
+    last.tasks_after = [...(last.tasks_after ?? []), ...waiting];
+  }
   return entries;
 }
 
@@ -154,13 +245,20 @@ export function TaskList({
   endpoints,
   rows,
   onChange,
+  isAdmin,
 }: {
   endpoints: Endpoint[];
   rows: EntryRow[];
   onChange: (rows: EntryRow[]) => void;
+  isAdmin: boolean;
 }) {
   const pauses = useLoad(() => api<PauseSettings>("/settings/pauses"), []);
+  // The longest custom task time (Settings -> Tasks); 0 = no limit, then a new pause starts at 60.
   const longest = pauses.data?.max_wait_minutes ?? 60;
+  const pauseCap = longest || PAUSE_MINUTES_MAX;
+  const pauseStart = longest || 60;
+  const defaultMinutes = pauses.data?.give_up_minutes ?? 2;
+  const giveUpCap = pauses.data?.max_run_minutes || PAUSE_MINUTES_MAX; // a run may not take longer than this
   const then = pauses.data?.when_over === "cancel" ? "the rest of the set is cancelled" : "the set continues by itself";
   const set = (key: number, change: Partial<EntryRow>) =>
     onChange(rows.map((row) => (row.key === key ? { ...row, ...change } : row)));
@@ -173,6 +271,17 @@ export function TaskList({
       ...rows,
       { key: nextKey++, kind: "endpoint", enabled: true, open: false, endpointId, name: "", fields: "" },
     ]);
+  const kubeconfigs = useLoad(() => api<{ id: number; name: string }[]>("/kubeconfigs/names"), []);
+  // kubectl / helm / curl tasks and bash tasks: admins, and testers only when Settings -> Tasks allows
+  // each (default off). Testers still see them, struck through (the app refuses them too).
+  const bashOff = !pauses.data?.bash_enabled; // Settings -> Tasks -> Enable bash tasks: off = nobody
+  const locked = (tool: ToolName) =>
+    (tool === "bash" && bashOff) ||
+    (!isAdmin && !(tool === "bash" ? pauses.data?.testers_use_bash : pauses.data?.testers_use_tools));
+  const lockedReason = (tool: ToolName) =>
+    tool === "bash" && bashOff
+      ? "turned off (an admin can turn bash tasks on in Settings → Tasks)"
+      : "admins only (an admin can allow testers in Settings → Tasks)";
   const addTask = (kind: string) => {
     if (kind === "pause")
       onChange([
@@ -185,9 +294,27 @@ export function TaskList({
           endpointId: 0,
           name: "",
           fields: "",
-          minutes: longest,
+          minutes: pauseStart,
         },
       ]);
+    // A tool task opens its ⚙ at once: it needs a command (and kubectl / helm a kubeconfig).
+    if (isTool(kind)) {
+      const onlyKubeconfig = kubeconfigs.data?.length === 1 ? kubeconfigs.data[0].id : null;
+      onChange([
+        ...rows,
+        {
+          key: nextKey++,
+          kind,
+          enabled: true,
+          open: true,
+          endpointId: 0,
+          name: kind,
+          fields: "",
+          line: "",
+          kubeconfigId: kind === "kubectl" || kind === "helm" ? onlyKubeconfig : null,
+        },
+      ]);
+    }
   };
   // Moving: drag the ☰ handle (dnd-kit, the usual React library for sortable lists): the other
   // tasks slide aside while dragging, so where it shows is where it lands. Keyboard: Space on the
@@ -245,7 +372,7 @@ export function TaskList({
         <div className="task-adder">
           <span className="field-label">Other tasks</span>
           <Info
-            text={`Pause: between two runs the set stops and waits until someone presses Continue on the Runs page (everything else in the queue waits too). At most ${longest} minutes (Settings → Pauses), then ${then}.`}
+            text={`${TOOL_TASK_TEXT.kinds}\nA pause waits ${longest ? `at most ${longest} minutes (Settings → Tasks)` : "as long as its own wait"}, then ${then}.\n${TOOL_TASK_TEXT.order}`}
           />
           <SearchSelect
             ariaLabel="Add task"
@@ -253,7 +380,16 @@ export function TaskList({
             disabled={otherCount >= MAX_OTHER_TASKS}
             onChange={(kind: string) => addTask(kind)}
             placeholder={otherCount >= MAX_OTHER_TASKS ? `At most ${MAX_OTHER_TASKS} other tasks` : "+ Add task…"}
-            options={[{ value: "pause", label: "⏸ Pause" }]}
+            options={[
+              { value: "pause", label: "⏸ Pause", detail: "wait for Continue" },
+              ...TOOLS.map((tool) => ({
+                value: tool,
+                label: tool,
+                disabled: locked(tool),
+                struck: locked(tool),
+                detail: locked(tool) ? lockedReason(tool) : TOOL_DETAIL[tool],
+              })),
+            ]}
           />
         </div>
       </fieldset>
@@ -286,9 +422,20 @@ export function TaskList({
                           {handle}
                           <span className="task-number">{index + 1}.</span>
                           {/* The type icon comes first, whatever name the task has. */}
-                          <TaskIcon kind={row.kind} />
+                          <TaskIcon kind={isTool(row.kind) ? "tool" : row.kind} />
                           <span className="entry-text">
-                            {row.kind === "endpoint" ? (
+                            {isTool(row.kind) ? (
+                              <>
+                                <b>{named || row.kind}</b>{" "}
+                                <span
+                                  className="muted mono small entry-command"
+                                  title={`${row.kind} ${row.line ?? ""}`}
+                                >
+                                  {named ? `${row.kind} ` : ""}
+                                  {row.line || (row.kind === "bash" ? "no script yet" : "no command yet")}
+                                </span>
+                              </>
+                            ) : row.kind === "endpoint" ? (
                               <>
                                 <b>{endpoint?.name ?? "(deleted endpoint)"}</b>{" "}
                                 <span className="muted mono small">{endpoint?.model}</span>
@@ -366,6 +513,9 @@ export function TaskList({
                             </div>
                             <label className="small" htmlFor={`entry-fields-${row.key}`}>
                               Kwargs (JSON)
+                              <Info
+                                text={`Added to every request of this run, after the suite's extra request fields.\n${REQUEST_FIELDS_WARNING}`}
+                              />
                             </label>
                             <textarea
                               id={`entry-fields-${row.key}`}
@@ -388,6 +538,16 @@ export function TaskList({
                                 </div>
                               ))}
                             </div>
+                            <label className="small" htmlFor={`give-up-${row.key}`}>
+                              Give up after (minutes) <Info text={TASK_LIMIT_TEXT.giveUp} />
+                            </label>
+                            <NumberInput
+                              id={`give-up-${row.key}`}
+                              min={1}
+                              max={giveUpCap}
+                              value={row.giveUp ?? Math.min(defaultMinutes, giveUpCap)}
+                              onChange={(v) => set(row.key, { giveUp: Math.min(Math.max(1, v), giveUpCap) })}
+                            />
                             {/* Off (default): if this run fails, e.g. its endpoint cannot be reached, the rest of the set is not run. */}
                             <span className="small">On failure</span>
                             <label className="check small">
@@ -399,6 +559,15 @@ export function TaskList({
                               Continue on failure
                             </label>
                           </div>
+                        )}
+                        {row.open && isTool(row.kind) && (
+                          <ToolTaskPanel
+                            row={{ ...row, kind: row.kind }}
+                            change={(fields) => set(row.key, fields)}
+                            kubeconfigs={kubeconfigs.data ?? []}
+                            longest={longest}
+                            defaultMinutes={defaultMinutes}
+                          />
                         )}
                         {row.open && row.kind === "pause" && (
                           <div className="entry-panel">
@@ -422,13 +591,15 @@ export function TaskList({
                               <NumberInput
                                 id={`pause-minutes-${row.key}`}
                                 min={1}
-                                max={longest}
-                                value={row.minutes ?? longest}
-                                onChange={(v) => set(row.key, { minutes: Math.min(Math.max(1, v), longest) })}
+                                max={pauseCap}
+                                value={row.minutes ?? pauseStart}
+                                onChange={(v) => set(row.key, { minutes: Math.min(Math.max(1, v), pauseCap) })}
                               />
                               <span className="hint">
-                                1 to {longest} (the longest wait, Settings → Pauses). If nobody presses Continue by
-                                then, {then}.
+                                {longest
+                                  ? `1 to ${longest} (the longest custom task time, Settings → Tasks).`
+                                  : "Any number of minutes (no limit in Settings → Tasks)."}{" "}
+                                If nobody presses Continue by then, {then}.
                               </span>
                             </div>
                           </div>
@@ -484,8 +655,29 @@ function SortableTask({
   );
 }
 
-/** The icon of a task's type, shown first on its line: a server for an endpoint run, a pause sign for a pause. */
-export function TaskIcon({ kind }: { kind: "endpoint" | "pause" }) {
+/** The icon of a task's type, shown first on its line: a server for an endpoint run, a pause sign for a
+ *  pause, a prompt (>_) for a kubectl / helm / curl task. */
+export function TaskIcon({ kind }: { kind: "endpoint" | "pause" | "tool" }) {
+  if (kind === "tool")
+    return (
+      <svg
+        className="task-icon tool"
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-label="Command"
+        role="img"
+      >
+        <rect x="3" y="4" width="18" height="16" rx="2" />
+        <polyline points="7 9 10 12 7 15" />
+        <line x1="12" y1="15" x2="17" y2="15" />
+      </svg>
+    );
   return (
     <svg
       className={"task-icon " + kind}
@@ -550,7 +742,8 @@ function TasksHelp() {
           <b>⊘ Disable:</b> the task is skipped but stays in the list (the sign turns red).
         </li>
         <li>
-          <b>⚙ Settings:</b> a run's name and kwargs, or a pause's minutes.
+          <b>⚙ Settings:</b> a run's name and kwargs, a pause's minutes, a kubectl / helm / curl task's command, or a
+          bash task's script.
         </li>
         <li>
           <b>🗑 Delete:</b> remove the task.

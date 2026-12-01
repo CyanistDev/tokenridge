@@ -65,15 +65,33 @@ def _encryption_key() -> tuple[str, bool]:
 
 # Release builds pass the public version number (Docker build argument APP_VERSION); development
 # builds show the internal one, the same as frontend/package.json.
-APP_VERSION = os.getenv("APP_VERSION", "").strip() or "0.1.0"
+APP_VERSION = os.getenv("APP_VERSION", "").strip() or "0.2.0"
 DATABASE_URL = _database_url()
 ENCRYPTION_KEY, ENCRYPTION_KEY_FROM_ENV = _encryption_key()
 SECRET_KEY = _secret_key()
 SESSION_HOURS = int(os.getenv("SESSION_HOURS", "12"))
+
+
+def env_flag(name: str) -> bool:
+    """On for true / True / 1; anything else, or unset, is off."""
+    return os.getenv(name, "").strip().lower() in ("true", "1")
+
+
 # Set to "true" when the app is served over HTTPS so the cookie is HTTPS-only.
-COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
+COOKIE_SECURE = env_flag("COOKIE_SECURE")
 
 # The first admin account, made once when the app starts with no users at all. After that the database
 # decides: changing these variables does nothing (passwords are changed in the app, on the Access page).
 INITIAL_ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "").strip() or "admin"
 INITIAL_ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
+
+# Shared sign-up token: while SECURE_AGENTS is off, any agent that has it can sign up. Empty = none.
+AGENT_SIGNUP_TOKEN = os.getenv("AGENT_SIGNUP_TOKEN", "").strip()
+
+
+def secure_agents_from_env() -> bool:
+    """SECURE_AGENTS=true: agents sign up only with tokens made in Settings -> Agents. Off when unset."""
+    return env_flag("SECURE_AGENTS")
+
+
+SECURE_AGENTS = secure_agents_from_env()

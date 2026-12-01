@@ -1,6 +1,4 @@
 // Shapes of the data the server sends (runs, suites, endpoints, settings).
-import { can } from "./api";
-import { mean } from "./format";
 
 export type Role = "none" | "reader" | "tester" | "admin";
 
@@ -15,6 +13,8 @@ export type Level = {
   repetitions: number;
   metrics: Record<string, Stat>;
   server: Record<string, Stat>;
+  /** The vLLM server restarted during this level: its server numbers count from the restart. */
+  server_restarted?: boolean;
   /** KV cache filling only ("concurrency" is then the count of unique prompts): repetition 1 (cold)
    *  and repetitions 2+ (warm), averaged the same way. */
   cold?: LevelPart;
@@ -64,11 +64,19 @@ export type SuiteConfig = {
     tokenizer: string;
   };
   api_mode: "chat" | "completions";
+  /** none = no system prompt; saved = system_prompt_id from the System prompts tab; custom = system_prompt. */
+  system_prompt_source?: "none" | "saved" | "custom";
+  system_prompt_id?: number | null;
+  /** The text sent (for saved: the chosen one's text, filled in by the server). */
   system_prompt: string;
+  /** The saved system prompt's name, kept on runs. */
+  system_prompt_name?: string;
   /** custom = prompts typed into the suite; saved = the prompt sets prompt_set_ids, in order. */
   prompt_source?: "custom" | "saved";
   prompt_set_ids?: number[];
   prompts: string[];
+  /** Suites lists (?brief=true): the number of prompts, whose texts are left out. */
+  prompt_count?: number;
   max_tokens: number;
   temperature: number;
   concurrency_levels: number[];
@@ -134,6 +142,23 @@ export type PromptSet = {
   used_by: { id: number; name: string }[];
 };
 
+/** A saved system prompt (Test suites -> System prompts tab). */
+export type SystemPrompt = {
+  id: number;
+  name: string;
+  description: string;
+  source: string;
+  locked: boolean;
+  characters: number;
+  preview: string;
+  text?: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  /** Suites that chose it. */
+  used_by: { id: number; name: string }[];
+};
+
 export type Reproduce = {
   install: string;
   command: string;
@@ -141,6 +166,8 @@ export type Reproduce = {
   note: string;
   concurrency?: number;
   level?: number;
+  /** Which system prompt is sent and where (Show command only; runs have system_prompt_note). */
+  system_prompt?: string;
 };
 
 /** One stage's server numbers: counter growth, histogram summaries, gauge readings. */
@@ -193,11 +220,16 @@ export type Run = {
   paused_until?: string | null;
   /** When this run started to wait for Continue (stays set after it went on). */
   paused_at?: string | null;
-  /** For a paused run: what happens when the wait is over (Settings -> Pauses). */
+  /** For a paused run: what happens when the wait is over (Settings -> Tasks). */
   pause_when_over?: "continue" | "cancel" | null;
   /** Run page only: every run of the set, for the variant switcher. */
   group?: SetMember[];
   live: { progress: number; text: string; stage: number; stages: number } | null;
+  /** The agent that runs it (null for runs from before agents; agent_name stays after the agent is removed). */
+  agent_id: number | null;
+  agent_name: string;
+  /** Why a queued run has not started yet ("" when nothing holds it). */
+  wait_reason: string;
   headline?: {
     concurrency: number;
     output_tokens_per_s: number | null;
@@ -205,6 +237,11 @@ export type Run = {
     latency_ms_p95: number | null;
   };
   config?: SuiteConfig;
+  /** Which system prompt the run sent and where (Reproduce). */
+  system_prompt_note?: string;
+  tasks_before?: ToolTask[]; // kubectl / helm / curl tasks (run page)
+  tasks_after?: ToolTask[];
+  task_results?: ToolTaskResult[];
   summary?: {
     by_concurrency: Level[];
     top_errors: { error: string; count: number }[];
@@ -225,6 +262,8 @@ export type PlannedTest = {
   suite_name: string;
   endpoint_names: string[];
   missing_endpoints: number;
+  agent_id: number | null;
+  agent_name: string;
   model: string;
   notes: string;
   run_at: string;
@@ -251,6 +290,17 @@ export type SetMember = {
   pause_name?: string;
   paused_until?: string | null;
   pause_when_over?: "continue" | "cancel" | null;
+  started_at: string | null;
+  finished_at: string | null;
+  endpoint_name: string;
+  model: string;
+  notes: string;
+  has_server_metrics: boolean;
+  has_readings: boolean; // of the server, about every second
+  /** How the pause before this run ended; "" = it has not, or it ended before this was recorded. */
+  pause_end: "" | "continued" | "cancelled" | "timer_continued" | "timer_cancelled" | "stopped";
+  pause_ended_at: string | null;
+  pause_ended_by: string;
 };
 
 export type RunEntry = {
@@ -260,7 +310,36 @@ export type RunEntry = {
   pause_after?: boolean;
   pause_minutes?: number;
   continue_on_failure?: boolean;
+  give_up_minutes?: number | null; // null = the default (Settings -> Tasks)
   pause_name?: string;
+  tasks_before?: ToolTask[]; // kubectl / helm / curl, right before this run
+  tasks_after?: ToolTask[]; // ... and right after it
+};
+
+export type ToolName = "kubectl" | "helm" | "curl" | "bash";
+
+/** A kubectl, helm, curl or bash task of a run set (New run, Other tasks), as typed. */
+export type ToolTask = {
+  tool: ToolName;
+  line: string; // the command line after the tool's name; bash: the script
+  kubeconfig_id: number | null;
+  values: string; // helm: a values file (YAML)
+  minutes: number | null; // null = the default (Settings -> Tasks)
+  skip_cert_check: boolean; // curl: -k is allowed only with this
+  continue_on_failure: boolean;
+  name: string;
+  hidden?: boolean; // readers: only the tool, name and result are sent, not the command, YAML or output
+};
+
+/** What a tool task did, as the agent reported it. */
+export type ToolTaskResult = {
+  when: "before" | "after";
+  index: number;
+  status: "ok" | "failed" | "stopped";
+  exit_code: number | null;
+  seconds: number;
+  output: string;
+  error: string;
 };
 
 /** GET /runs/{id}/clone: what the New run window opens with for Clone (nothing is started). */
@@ -276,10 +355,19 @@ export type CloneData = {
   notes: string;
   entries: RunEntry[];
   missing_endpoints: string[];
+  agent_id: number | null;
 };
 
-/** Settings -> Pauses: how long a set waits for Continue after a "Pause after" line, and what happens then. */
-export type PauseSettings = { max_wait_minutes: number; when_over: "continue" | "cancel" };
+/** Settings -> Tasks (stored as "pauses"): longest custom task, longest endpoint task (0 = no limit). */
+export type PauseSettings = {
+  max_wait_minutes: number;
+  max_run_minutes: number;
+  give_up_minutes: number; // for endpoint and kubectl / helm / curl tasks without their own time
+  when_over: "continue" | "cancel";
+  testers_use_tools: boolean; // testers may use kubectl / helm / curl tasks too (default: admins only)
+  bash_enabled: boolean; // bash tasks may be used at all (default off: nobody)
+  testers_use_bash: boolean; // testers may use bash tasks too (default: admins only)
+};
 
 /** AI assistant: one chat of the signed-in user. */
 export type AiChat = { id: number; title: string; created_at: string; updated_at: string };
@@ -295,6 +383,9 @@ export type AiProposal = {
   api_key_field: boolean;
   form: { kind: "suite" | "run"; data: Record<string, unknown> } | null;
   danger: boolean;
+  /** Written by the app from the method and path ("Deletes run #5"), never by the model. */
+  action?: string;
+  facts?: string[]; // written by the app from the body: role, groups, addresses, task commands
 };
 
 export type AiQuestion = { question: string; options: { label: string; explanation?: string }[]; multiple: boolean };
@@ -316,6 +407,41 @@ export type AiMessage = {
   question?: AiQuestion;
   result?: string;
   link?: string | null;
+  /** update_todo_list: the assistant's plan for a longer request. */
+  todo?: AiTodoStep[];
 };
 
+export type AiTodoStep = { text: string; done: boolean };
+
 export type AiChatDetail = AiChat & { answering: boolean; messages: AiMessage[] };
+
+/** An agent as admins see it (Settings -> Agents). Never its key or sign-up token. */
+export type AgentStatus = "online" | "busy" | "offline" | "off" | "needs_token";
+export type Agent = {
+  id: number;
+  name: string;
+  /** Signed up with the shared AGENT_SIGNUP_TOKEN from .env. */
+  shared_key: boolean;
+  enabled: boolean;
+  status: AgentStatus;
+  current_run_id: number | null;
+  last_contact_at: string | null;
+  last_address: string;
+  versions: { guidellm?: string; aiperf?: string; agent?: string };
+  versions_differ: boolean;
+  created_by: string;
+  created_at: string;
+};
+
+/** GET /agents/names: what every signed-in user sees, for the agent pickers. */
+export type AgentName = { id: number; name: string; status: AgentStatus };
+
+/** Settings -> Kubeconfigs (admin): never the content, only what it points at. */
+export type Kubeconfig = {
+  id: number;
+  name: string;
+  contexts: string[];
+  clusters: { name: string; server: string }[];
+  created_by: string;
+  created_at: string;
+};

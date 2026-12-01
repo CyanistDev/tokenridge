@@ -21,6 +21,9 @@ export function vsAverage(values: (number | null | undefined)[]): (number | null
   return values.map((v) => (v === null || v === undefined ? null : ((v - average) / Math.abs(average)) * 100));
 }
 
+export const HIGHER_IS_BETTER = "Higher is better.";
+export const LOWER_IS_BETTER = "Lower is better.";
+
 /** "+28%" / "−49%" against the average: green when better, red when worse (better = higher or lower). */
 export function Delta({ percent, better }: { percent: number | null; better: "high" | "low" }) {
   if (percent === null) return null;
@@ -120,6 +123,7 @@ function tickText(v: number): string {
 export function LineCard({
   title,
   subtitle,
+  goal,
   info,
   data,
   series,
@@ -132,6 +136,8 @@ export function LineCard({
 }: {
   title: string;
   subtitle?: string;
+  /** Which way is better, shown in bold after the subtitle (HIGHER_IS_BETTER, LOWER_IS_BETTER). */
+  goal: string;
   info?: string;
   data: ChartRow[];
   series: Series[];
@@ -157,7 +163,9 @@ export function LineCard({
         {title}
         {info && <Info text={info} />}
       </div>
-      <div className="chart-sub">{subtitle || `${unit} by ${xLabel.toLowerCase()}`}</div>
+      <div className="chart-sub">
+        {subtitle || `${unit} by ${xLabel.toLowerCase()}`}. <b>{goal}</b>
+      </div>
       {visible.length === 0 ? (
         <div className="empty">No data</div>
       ) : (

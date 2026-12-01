@@ -23,21 +23,31 @@ described once, typed, in api.SuiteConfig.
 import asyncio
 import hashlib
 import json
-import random
 import os
+import random
 import shlex
 import shutil
 import tempfile
+import time
+import urllib.parse
 from importlib import metadata
 from pathlib import Path
 
 import certifi
 
-from . import stats
+from . import stats, tool_process
 
 ENGINE_LABELS = {"guidellm": "GuideLLM", "aiperf": "NVIDIA AIPerf"}
 # Runs made by older versions may have used the app's own generator, which was removed.
 RETIRED_LABELS = {"builtin": "Built-in (retired)"}
+
+
+def engine_label(config: dict | None) -> str:
+    """The engine's name from a run's settings: there from the start, also when a run failed or was cancelled."""
+    engine = (config or {}).get("engine")
+    return ENGINE_LABELS.get(engine) or RETIRED_LABELS.get(engine, "Built-in (retired)")
+
+
 STAT_NAMES = ("mean", "min", "p50", "p90", "p95", "p99", "max")
 # Rows written to the prompt file when a stage runs for a fixed time instead of a fixed count.
 DURATION_MODE_ROWS = 20000
@@ -75,10 +85,12 @@ EMPTY_ROW = {
 
 
 def engine_version(engine: str) -> str:
+    """The installed version (in the agent image), else the version the images were built for
+    (the app image has no engines: GUIDELLM_VERSION / AIPERF_VERSION from the build)."""
     try:
         return metadata.version(engine)
     except metadata.PackageNotFoundError:
-        return "not installed"
+        return os.getenv(f"{engine.upper()}_VERSION", "").strip() or "not installed"
 
 
 def split_base_url(base_url: str) -> tuple[str, str]:
@@ -290,12 +302,30 @@ def stage_prompt_rows(config: dict, concurrency: int) -> int:
 # ------------------------------------------------------------------ prompt files
 
 
+def sends_system_prompt(config: dict) -> bool:
+    return bool(config["system_prompt"]) and config["api_mode"] == "chat"
+
+
 def guidellm_row(config: dict, text: str) -> str:
-    """One line of GuideLLM's prompts.jsonl."""
+    """One line of GuideLLM's prompts.jsonl: the system prompt goes in front of the (tagged) prompt,
+    untagged, so the server can cache it."""
     row = {"prompt": text}
-    if config["system_prompt"] and config["api_mode"] == "chat":
-        row["system_prompt"] = config["system_prompt"]  # stays first, so it can still be cached
+    if sends_system_prompt(config):
+        row["system_prompt"] = config["system_prompt"]
     return json.dumps(row)
+
+
+def aiperf_row(config: dict, text: str) -> str:
+    """One line of AIPerf's prompts.jsonl. With a system prompt it is a one-question conversation whose
+    first turn is the system prompt (AIPerf's multi_turn format sends it as the system message of the
+    request, untagged, like GuideLLM's system_prompt field); without one, its single_turn format."""
+    if sends_system_prompt(config):
+        return json.dumps({"turns": [{"role": "system", "text": config["system_prompt"]}, {"text": text}]})
+    return json.dumps({"text": text})
+
+
+def aiperf_dataset_type(config: dict) -> str:
+    return "multi_turn" if sends_system_prompt(config) else "single_turn"
 
 
 def prompt_file_lines(
@@ -331,7 +361,7 @@ def prompt_file_lines(
     count = total if limit is None else min(limit, total)
     if engine == "guidellm":
         return [guidellm_row(config, text_at(i)) for i in range(count)], total
-    return [json.dumps({"text": text_at(i)}) for i in range(count)], total
+    return [aiperf_row(config, text_at(i)) for i in range(count)], total
 
 
 def stage_file(engine: str, config: dict, concurrency: int, repetition: int) -> str:
@@ -511,7 +541,7 @@ class StageContext:
 
         def clean(text: str) -> str:
             text = text.replace(str(folder) + "/", "").replace(str(folder), ".")
-            return text.replace(self.api_key, "YOUR_API_KEY") if self.api_key else text
+            return hide_key(text, self.api_key)
 
         self.reproduce = {
             "concurrency": concurrency,
@@ -545,8 +575,49 @@ class StageContext:
         return stage_prompt_rows(self.config, concurrency)
 
 
-async def run_tool(command: list[str], env: dict, folder: Path, ctx: StageContext) -> None:
-    """Start an external tool, wait for it, and stop it when the run is cancelled."""
+TOOL_EXTRA_S = 600  # for a tool to start, and to work out the results of many requests
+LOG_TAIL = 1500  # characters of the tool's output shown in a stage error
+
+
+def key_forms(api_key: str) -> list[str]:
+    """Every way the key can appear in a command or log: as written, in JSON, shell-quoted, in a URL."""
+    if not api_key:
+        return []
+    forms = {api_key, json.dumps(api_key)[1:-1], shlex.quote(api_key), urllib.parse.quote(api_key, safe="")}
+    return sorted(forms, key=len, reverse=True)  # longest first, so no form is left half hidden
+
+
+def hide_key(text: str, api_key: str, placeholder: str = "YOUR_API_KEY") -> str:
+    for form in key_forms(api_key):
+        text = text.replace(form, placeholder)
+    return text
+
+
+def log_tail(log_path: Path, api_key: str) -> str:
+    """The end of a tool's output with the key hidden. Read longer than shown, so a key cut at the
+    start of the read part is not shown either."""
+    margin = 2 * max((len(form) for form in key_forms(api_key)), default=0)
+    with open(log_path, "rb") as log:
+        log.seek(0, os.SEEK_END)
+        log.seek(max(0, log.tell() - 4 * (LOG_TAIL + margin)))
+        text = log.read().decode("utf-8", errors="replace")
+    return hide_key(text, api_key)[-LOG_TAIL:]
+
+
+def tool_limit_s(config: dict) -> float | None:
+    """How long a tool may take for one stage before it counts as stuck. Only fixed-time stages have
+    one (the others end when their requests do), far above what they need: it must never stop a
+    healthy stage, only one that would hold up its agent forever."""
+    if config["load_mode"] != "duration":
+        return None
+    return 2 * config["duration_seconds"] + config["request_timeout_s"] + TOOL_EXTRA_S
+
+
+async def run_tool(
+    command: list[str], env: dict, folder: Path, ctx: StageContext, limit_s: float | None = None
+) -> None:
+    """Start an external tool and wait for it. It is stopped when the run is cancelled, or after
+    `limit_s` (then the stage fails)."""
     log_path = folder / "tool.log"
     # The tools keep copies of the prompt file: GuideLLM in its dataset cache, AIPerf in temporary
     # files. Both go into the stage folder, which is deleted when the stage ends, so no tagged or
@@ -561,31 +632,46 @@ async def run_tool(command: list[str], env: dict, folder: Path, ctx: StageContex
         ),
     }
     with open(log_path, "wb") as log:
-        process = await asyncio.create_subprocess_exec(
-            *command,
-            stdout=log,
-            stderr=asyncio.subprocess.STDOUT,
-            cwd=folder,
-            env={**os.environ, **env, **keep_out, "HOME": os.environ.get("HOME", "/tmp"), "NO_COLOR": "1"},
+        # Its own process group, so a cancel (or the run's time limit) stops it with everything
+        # it started; whatever it leaves running when it ends is stopped too (tool_process).
+        started = await tool_process.start(
+            command,
+            {**os.environ, **env, **keep_out, "HOME": os.environ.get("HOME", "/tmp"), "NO_COLOR": "1"},
+            folder,
+            log,
         )
+        process = started.process
         waiter = asyncio.create_task(process.wait())
+        give_up = None if limit_s is None else time.monotonic() + limit_s
+        stuck = False
         try:
-            while not waiter.done():
+            while not waiter.done() and not stuck:
                 if ctx.is_cancelled():
-                    process.terminate()
+                    break
                 await asyncio.wait([waiter], timeout=0.5)
+                stuck = not waiter.done() and give_up is not None and time.monotonic() >= give_up
         finally:
-            if process.returncode is None:
-                process.kill()
-                await process.wait()
+            await tool_process.stop_all(started)
+            waiter.cancel()
+    tail = log_tail(log_path, ctx.api_key)
+    if stuck and not ctx.is_cancelled():
+        raise RuntimeError(
+            f"{command[0]} did not end and was stopped after {limit_s / 60:.0f} minutes, "
+            f"far longer than this fixed-time level needs. Its last output: {tail}"
+        )
     if process.returncode != 0 and not ctx.is_cancelled():
-        tail = log_path.read_text(errors="replace")[-1500:]
         raise RuntimeError(f"{command[0]} exited with code {process.returncode}: {tail}")
 
 
 def finish_metrics(metrics: dict, rows: list[dict]) -> dict:
     """Parts that are the same for every engine."""
     metrics["error_rate"] = metrics["errors"] / metrics["requests"] if metrics["requests"] else 0.0
+    # Token speeds from the stage's own tokens and time, the same way for every engine: AIPerf's
+    # own figure was several times too high on very short stages (vLLM agreed with this one).
+    if metrics.get("duration_s"):
+        completion = metrics.get("completion_tokens") or 0
+        metrics["output_tokens_per_s"] = completion / metrics["duration_s"]
+        metrics["total_tokens_per_s"] = ((metrics.get("prompt_tokens") or 0) + completion) / metrics["duration_s"]
     # Speed of one stream after its first token. Neither tool reports it in the same way,
     # so it is derived for all engines from the per-request time between tokens.
     if not any(key.startswith("req_tokens_per_s") for key in metrics):
@@ -675,7 +761,7 @@ async def run_guidellm(ctx: StageContext, concurrency: int, folder: Path) -> tup
     )
     if ctx.dry_run:
         return {}, []
-    await run_tool(command, {"SSL_CERT_FILE": ctx.ca_bundle}, folder, ctx)
+    await run_tool(command, {"SSL_CERT_FILE": ctx.ca_bundle}, folder, ctx, limit_s=tool_limit_s(config))
     if ctx.is_cancelled():
         return {}, []
 
@@ -774,7 +860,7 @@ async def run_aiperf(ctx: StageContext, concurrency: int, folder: Path) -> tuple
         "--input-file",
         str(folder / "prompts.jsonl"),
         "--custom-dataset-type",
-        "single_turn",
+        aiperf_dataset_type(config),
         "--dataset-sampling-strategy",
         "sequential",  # prompts in file order, like GuideLLM
         "--output-tokens-mean",
@@ -802,8 +888,6 @@ async def run_aiperf(ctx: StageContext, concurrency: int, folder: Path) -> tuple
         command += ["--custom-endpoint", "/chat/completions" if chat else "/completions"]
     if ctx.api_key:
         command += ["--api-key", ctx.api_key]
-    if chat and config["system_prompt"]:
-        command += ["--system-prompt", config["system_prompt"]]
     if options["use_server_token_count"]:
         command += ["--use-server-token-count"]
     # Without this AIPerf tries to download a tokenizer named like the model, which fails
@@ -829,7 +913,7 @@ async def run_aiperf(ctx: StageContext, concurrency: int, folder: Path) -> tuple
     )
     if ctx.dry_run:
         return {}, []
-    await run_tool(command, {"SSL_CERT_FILE": ctx.ca_bundle, **tls_env}, folder, ctx)
+    await run_tool(command, {"SSL_CERT_FILE": ctx.ca_bundle, **tls_env}, folder, ctx, limit_s=tool_limit_s(config))
     if ctx.is_cancelled():
         return {}, []
 
@@ -915,9 +999,26 @@ async def preview_command(
         ctx.dry_run = True
         ctx.set_stage(repetition, concurrency)  # a cache test: concurrency = the count of unique prompts
         await ADAPTERS[engine](ctx, stage_concurrency(config, concurrency), folder)
-        return ctx.reproduce
+        return {**ctx.reproduce, "system_prompt": system_prompt_note(config, engine)}
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+
+
+def system_prompt_note(config: dict, engine: str = "") -> str:
+    """Which system prompt the command sends, and where it is in the command or files (Show command,
+    Reproduce): sent untagged, so the server can cache it."""
+    text = config.get("system_prompt") or ""
+    if config.get("api_mode") != "chat":
+        return "None: completions requests have no system message."
+    if not text:
+        return "None."
+    name = config.get("system_prompt_name") or "Custom"
+    where = (
+        'the first turn ("role": "system") of every line of prompts.jsonl'
+        if (engine or config.get("engine")) == "aiperf"
+        else 'the "system_prompt" field of every line of prompts.jsonl'
+    )
+    return f"{name} ({len(text):,} characters), sent untagged in {where}."
 
 
 async def run_external_stage(engine: str, ctx: StageContext, concurrency: int) -> tuple[dict, list[dict]]:

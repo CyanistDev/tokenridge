@@ -8,15 +8,18 @@ Three kinds of tools:
   read     run at once (list, get, compare, help, test an endpoint); the result goes back to the model.
   propose  never run by the model: they build a proposal card (what would be sent where); the turn
            stops, and only the user's Confirm sends it (ai.confirm_proposal).
-  ui       talk to the page: ask_user (a question with options), open_page, start_new_chat.
+  ui       talk to the page: ask_user (a question with options), open_page, start_new_chat,
+           update_todo_list (the plan of a longer request as a checklist).
 
 The tool list is MCP-shaped (name, description, JSON schema), so an MCP server can reuse it.
 """
 
+import difflib
 import json
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
+from typing import Any
 
 import httpx
 from pydantic import ValidationError
@@ -27,6 +30,9 @@ from .ai_help import HELP_TOPICS
 RESULT_MAX = 12_000
 # Paths the assistant may never call, also not through a confirmed proposal.
 BLOCKED_PATHS = re.compile(r"^/(auth|ai)(/|$)|^/users/\d+/password$|^/settings/sso(/|$)")
+# Path text that httpx or the router would change before the route is found ("/runs/5/../../users",
+# "/%75sers"): refused, so the path that is checked is the path that is called.
+UNSAFE_PATH = re.compile(r"%|\\|//|#|[\x00-\x1f\x7f]|(^|/)\.{1,2}(/|$)")
 # Pages open_page may open.
 PAGES = re.compile(r"^/(runs(/\d+)?|compare\?ids=[\d,]+|planned|suites|endpoints|settings|access|about)$")
 
@@ -46,9 +52,9 @@ KEY_METRICS = [
     "latency_ms_p95",
 ]
 # compare_runs shows fewer per run (up to 8 runs side by side).
-COMPARE_METRICS = ["error_rate", "output_tokens_per_s", "ttft_ms_p95", "latency_ms_p95"]
+COMPARE_METRICS = ["error_rate", "output_tokens_per_s", "ttft_ms_p50", "ttft_ms_p95", "latency_ms_p95"]
 # Text that looks like an API key or token (it must never be written into a name or notes).
-KEY_LIKE = re.compile(r"\bsk-[\w-]{4,}|api[ _-]?key|\bkey\s*[:=]|\btoken\s*[:=]|bearer\s", re.I)
+KEY_LIKE = re.compile(r"\bsk-[\w-]{4,}|api[ _-]?key|\bkey\s*[:=]|\btoken\s*[:=]|bearer\s", re.IGNORECASE)
 
 
 class ToolError(Exception):
@@ -73,7 +79,10 @@ class AppClient:
         """GET a JSON value; an error becomes a ToolError with the API's own message."""
         response = await self.call("GET", path, params=params)
         if response.status_code >= 400:
-            raise ToolError(f"HTTP {response.status_code}: {error_text(response)}")
+            raise ToolError(
+                f"HTTP {response.status_code}: {error_text(response)}. Next: check the ids with a list tool and try once more; "
+                "if it fails again, tell the user what failed."
+            )
         return response.json()
 
     async def close(self):
@@ -95,14 +104,23 @@ def error_text(response: httpx.Response) -> str:
 
 
 def rounded(value: Any) -> Any:
-    """Numbers with 4 significant digits, so results stay short."""
+    """Numbers with 4 significant digits, so results stay short. Text in token, key, password and
+    secret fields is hidden: results go into the chat and to the AI endpoint (a new agent's
+    sign-up token, for example)."""
     if isinstance(value, float):
         return float(f"{value:.4g}")
     if isinstance(value, dict):
-        return {k: rounded(v) for k, v in value.items()}
+        return {k: "(hidden)" if is_secret(k, v) else rounded(v) for k, v in value.items()}
     if isinstance(value, list):
         return [rounded(v) for v in value]
     return value
+
+
+SECRET_FIELD = re.compile(r"(token|password|secret|api_key|_key)$", re.IGNORECASE)
+
+
+def is_secret(name: Any, value: Any) -> bool:
+    return isinstance(value, str) and bool(value) and bool(SECRET_FIELD.search(str(name)))
 
 
 def short(text: str, limit: int) -> str:
@@ -446,6 +464,71 @@ def compared_run(run: dict, all_metrics: bool, names: list[str] | None) -> dict:
     return out
 
 
+# ask_user options_from: the lists the app fills itself (MCP elicitation: the server builds the question),
+# so names, ids and status are real. A small model invented options and mixed up ids (AI check 2026-11-28).
+CHOICE_LISTS = ("endpoints", "suites", "prompt_sets", "system_prompts", "agents")
+CHOICES_MAX = 8
+
+
+async def choice_options(app: AppClient, source: str, ids: list, recommended) -> list[dict]:
+    """Options for ask_user from the app's data: built-in or online first, the recommended one first of all."""
+    if source == "endpoints":
+        items = [
+            {"id": e["id"], "label": e["name"], "explanation": e.get("model") or ""}
+            for e in await app.get("/endpoints")
+            if not e["ai_only"]
+        ]
+    elif source == "suites":
+        items = [
+            {
+                "id": s["id"],
+                "label": s["name"],
+                "explanation": ("built-in · " if s.get("locked") else "") + short(s.get("description") or "", 80),
+                "first": bool(s.get("locked")),
+            }
+            for s in await app.get("/suites?brief=true")
+        ]
+    elif source == "prompt_sets":
+        items = [
+            {
+                "id": s["id"],
+                "label": s["name"],
+                "explanation": ("built-in · " if s.get("locked") else "") + f"{s.get('count', 0)} prompts",
+                "first": bool(s.get("locked")),
+            }
+            for s in await app.get("/prompt-sets")
+        ]
+    elif source == "system_prompts":
+        items = [
+            {
+                "id": s["id"],
+                "label": s["name"],
+                "explanation": ("built-in · " if s.get("locked") else "") + short(s.get("preview") or "", 80),
+                "first": bool(s.get("locked")),
+            }
+            for s in await app.get("/system-prompts")
+        ]
+    else:
+        hints = {"offline": "offline: the test waits until it is back", "needs_token": "waits for a sign-up token"}
+        items = [
+            {
+                "id": a["id"],
+                "label": a["name"],
+                "explanation": hints.get(a["status"], a["status"]),
+                "first": a["status"] in ("online", "busy"),
+            }
+            for a in await app.get("/agents/names")
+            if a["status"] != "off"
+        ]
+    wanted = [int(i) for i in ids or [] if str(i).isdigit()]
+    if wanted:
+        items = [i for i in items if i["id"] in wanted]
+    items.sort(key=lambda i: (i["id"] != recommended, not i.pop("first", False)))
+    if items and items[0]["id"] == recommended:
+        items[0]["label"] += " (recommended)"
+    return items[:CHOICES_MAX]
+
+
 async def list_suites(app: AppClient, args: dict) -> Any:
     suites = await app.get("/suites")
     text = (args.get("search") or "").lower()
@@ -478,7 +561,7 @@ async def get_suite(app: AppClient, args: dict) -> Any:
     suites = await app.get("/suites")
     suite = next((s for s in suites if s["id"] == int(args["suite_id"])), None)
     if not suite:
-        raise ToolError(f"No suite with id {args['suite_id']}")
+        raise ToolError(f"No suite with id {args['suite_id']}. Next: list_items kind suites for the real ids.")
     return {**{k: suite[k] for k in ("id", "name", "description", "locked")}, "config": config_brief(suite["config"])}
 
 
@@ -492,9 +575,26 @@ async def list_endpoints(app: AppClient, args: dict) -> Any:
 
 
 async def list_prompt_sets(app: AppClient, args: dict) -> Any:
-    keys = ["id", "name", "description", "locked", "count", "characters", "preview"]
-    sets = await app.get("/prompt-sets")
-    return {"prompt_sets": [{**{k: s.get(k) for k in keys}, "preview": short(s.get("preview"), 150)} for s in sets]}
+    keys = ["id", "name", "description", "count", "characters"]
+    sets = sorted(await app.get("/prompt-sets"), key=lambda s: not s.get("locked"))
+    # Built-in first and named so: with copies like "HumanEval (copy)" listed first, the model took a copy.
+    return {
+        "prompt_sets": [
+            {**{k: s.get(k) for k in keys}, "built_in": bool(s.get("locked")), "preview": short(s.get("preview"), 150)}
+            for s in sets
+        ]
+    }
+
+
+async def list_system_prompts(app: AppClient, args: dict) -> Any:
+    keys = ["id", "name", "description", "characters"]
+    rows = sorted(await app.get("/system-prompts"), key=lambda s: not s.get("locked"))
+    return {
+        "system_prompts": [
+            {**{k: s.get(k) for k in keys}, "built_in": bool(s.get("locked")), "preview": short(s.get("preview"), 150)}
+            for s in rows
+        ]
+    }
 
 
 async def get_prompt_set(app: AppClient, args: dict) -> Any:
@@ -518,23 +618,36 @@ async def get_suite_defaults(app: AppClient, args: dict) -> Any:
 async def app_help(app: AppClient, args: dict) -> Any:
     topic = args.get("topic", "")
     if topic not in HELP_TOPICS:
-        raise ToolError(f"Unknown topic. Topics: {', '.join(HELP_TOPICS)}")
+        raise ToolError(f"Unknown topic. Next: app_help with one of: {', '.join(HELP_TOPICS)}")
     return HELP_TOPICS[topic]
 
 
 async def test_endpoint(app: AppClient, args: dict) -> Any:
     response = await app.call("POST", f"/endpoints/{int(args['endpoint_id'])}/test")
     if response.status_code >= 400:
-        raise ToolError(f"HTTP {response.status_code}: {error_text(response)}")
+        raise ToolError(
+            f"HTTP {response.status_code}: {error_text(response)}. Next: check the ids with a list tool and try once more; "
+            "if it fails again, tell the user what failed."
+        )
     return response.json()
 
 
+NOT_AVAILABLE = "This path is not available to the assistant. Next: use the list_, get_ or propose_ tools."
+
+
+def checked_path(raw: Any) -> str:
+    """The API path the model asked for, as it will be called; ToolError for a blocked or unsafe one."""
+    path = "/" + str(raw or "").lstrip("/")
+    if path.startswith("/api/"):
+        path = path.removeprefix("/api")
+    route = path.split("?")[0]
+    if UNSAFE_PATH.search(route) or BLOCKED_PATHS.search(route) or "/export" in route:
+        raise ToolError(NOT_AVAILABLE)
+    return path
+
+
 async def api_get(app: AppClient, args: dict) -> Any:
-    path = "/" + str(args.get("path", "")).lstrip("/")
-    path = path.removeprefix("/api")
-    if BLOCKED_PATHS.search(path.split("?")[0]) or "/export" in path:
-        raise ToolError("This path is not available to the assistant")
-    return await app.get(path)
+    return await app.get(checked_path(args.get("path")))
 
 
 # ------------------------------------------------------------------ proposals
@@ -553,9 +666,59 @@ class Proposal:
     api_key_field: bool = False  # the card has an API key box (endpoints)
     form: dict | None = None  # "Open in form": {"kind": "suite" | "run", "data": ...}
     danger: bool = False
+    action: str = ""  # written by the app from method and path, always shown: the model cannot word it
+    facts: list[str] | None = None  # written by the app from the body: role, groups, address, tasks
+
+    def __post_init__(self):
+        self.action = self.action or describe_action(self.method, self.path)
+        if self.facts is None:
+            self.facts = body_facts(self.body)
+        self.danger = self.danger or bool(body_tasks(self.body))
 
     def as_dict(self) -> dict:
         return dict(self.__dict__)
+
+
+FACTS_MAX = 12  # lines on a card; more tasks are counted in the last line
+
+
+def body_tasks(body: Any) -> list[tuple[str, dict]]:
+    """Every kubectl, helm or curl task in a body: ("before" | "after", task), also inside entries."""
+    if not isinstance(body, dict):
+        return []
+    holders = [body, *[e for e in body.get("entries") or [] if isinstance(e, dict)]]
+    return [
+        (when, task)
+        for holder in holders
+        for when in ("before", "after")
+        for task in holder.get(f"tasks_{when}") or []
+        if isinstance(task, dict)
+    ]
+
+
+def body_facts(body: Any, group_names: dict[int, str] | None = None) -> list[str]:
+    """What the body changes that matters most, in the app's words (never the model's): the role,
+    the groups, the addresses, a new password (never its value) and each task's command."""
+    if not isinstance(body, dict):
+        return []
+    facts = []
+    if body.get("role"):
+        facts.append(f"Role: {body['role']}")
+    if isinstance(body.get("group_ids"), list):
+        names = [(group_names or {}).get(g, f"#{g}") for g in body["group_ids"]]
+        facts.append("Groups: " + (", ".join(map(str, names)) or "none"))
+    if body.get("base_url"):
+        facts.append(f"Address: {body['base_url']}")
+    if body.get("metrics_url"):
+        facts.append(f"Metrics address: {body['metrics_url']}")
+    if "password" in body:
+        facts.append("Sets a new password (not shown)")
+    tasks = body_tasks(body)
+    for when, task in tasks[:FACTS_MAX]:
+        facts.append(f"Task {when} the run: {task.get('tool', '?')} {task.get('line', '')}".strip()[:300])
+    if len(tasks) > FACTS_MAX:
+        facts.append(f"... and {len(tasks) - FACTS_MAX} more tasks (see What will be sent)")
+    return facts
 
 
 async def suite_base(app: AppClient, args: dict) -> dict:
@@ -564,21 +727,83 @@ async def suite_base(app: AppClient, args: dict) -> dict:
         suites = await app.get("/suites")
         base = next((s for s in suites if s["id"] == int(args["based_on_suite_id"])), None)
         if not base:
-            raise ToolError(f"No suite with id {args['based_on_suite_id']}")
+            raise ToolError(
+                f"No suite with id {args['based_on_suite_id']}. Next: list_items kind suites for the real ids."
+            )
         return dict(base["config"])
-    return dict(await app.get("/settings/suite-defaults"))
+    defaults = dict(await app.get("/settings/suite-defaults"))
+    kv_cache = defaults.pop("kv_cache", None) or {}
+    if (args.get("config") or {}).get("load_type") == "kv_cache":
+        # A KV cache filling suite starts from its own section of the defaults (as in the suite window).
+        defaults.update(kv_cache, warmup_requests=0, random_order=False)
+    return defaults
+
+
+# What the model hears when a suite has no prompts yet. It used to get only the validation message, try
+# again and make up a single prompt.
+NO_PROMPTS = (
+    "This suite has no prompts yet. Call ask_user with options_from prompt_sets "
+    "(recommend one; the built-in sets are fine), then propose_suite again with config "
+    '{"prompt_source": "saved", "prompt_set_ids": [...]}. Do not make up prompts: typed prompts only '
+    "when the user gave them."
+)
+
+
+# Setting names models used that the suite does not have, with what they meant.
+SETTING_FIXES = {
+    "levels": '"concurrency_levels"',
+    "concurrency": '"concurrency_levels"',
+    "server_metrics": '"vllm": {"enabled": true}',
+    "vllm_metrics": '"vllm": {"enabled": true}',
+    "prompt_sets": '"prompt_set_ids"',
+}
+
+
+def unknown_settings(config: dict, model) -> None:
+    """Refuse names the suite does not have: they used to be dropped without a word, so the defaults went
+    on the card instead of what the user asked for."""
+    known = set(model.model_fields)
+    wrong = []
+    for key in config:
+        if key in known:
+            continue
+        close = difflib.get_close_matches(key, known, n=1)
+        fix = SETTING_FIXES.get(key) or (f'"{close[0]}"' if close else "")
+        wrong.append(f'"{key}"' + (f" (use {fix})" if fix else ""))
+    if wrong:
+        raise ToolError(
+            "Unknown suite settings: "
+            + ", ".join(wrong)
+            + ". Use the exact names (app_help suite_settings) and propose again."
+        )
+
+
+async def system_prompt_summary(app: AppClient, config: dict) -> str:
+    if config["system_prompt_source"] == "saved":
+        names = {s["id"]: s["name"] for s in await app.get("/system-prompts")}
+        return names.get(config["system_prompt_id"], f"#{config['system_prompt_id']}")
+    if config["system_prompt_source"] == "custom":
+        return f"typed, {len(config['system_prompt']):,} characters"
+    return "none"
 
 
 async def propose_suite(app: AppClient, args: dict) -> Proposal:
     from .api import SuiteConfig  # here, not at the top: api imports nothing from the assistant
 
+    unknown_settings(args.get("config") or {}, SuiteConfig)
     config = await suite_base(app, args)
     config.update(args.get("config") or {})
+    prompts = config.get("prompts")
+    typed = isinstance(prompts, list) and any(isinstance(p, str) and p.strip() for p in prompts)
+    if not typed and not config.get("prompt_set_ids"):
+        raise ToolError(NO_PROMPTS)
     try:
         config = SuiteConfig(**config).model_dump()
     except ValidationError as exc:
         problems = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors())
-        raise ToolError(f"The config is not valid: {problems}")
+        raise ToolError(
+            f"The config is not valid: {problems}. Next: fix only these (names: app_help suite_settings) and propose once more."
+        ) from exc
     body = {"name": args.get("name") or "New suite", "description": args.get("description") or "", "config": config}
     suite_id = args.get("suite_id")
     load = config["cache_counts"] if config["load_type"] == "kv_cache" else config["concurrency_levels"]
@@ -594,6 +819,7 @@ async def propose_suite(app: AppClient, args: dict) -> Proposal:
             f"Load: {config['load_type']} {load}"
             + (f", {config['load_mode']}" if config["load_type"] == "concurrency" else ""),
             f"Prompts: {prompts}, max {config['max_tokens']} output tokens",
+            f"System prompt: {await system_prompt_summary(app, config)}",
             f"Repetitions: {config['repetitions']}, warm-up {config['warmup_requests']} requests",
             f"Server metrics: {'on' if config['vllm']['enabled'] else 'off'}",
         ],
@@ -605,26 +831,49 @@ async def propose_suite(app: AppClient, args: dict) -> Proposal:
     )
 
 
+def choose_agent(agent_list: list[dict], agent_id) -> dict:
+    """The agent a proposed run uses: the one named, or the only one there is."""
+    if agent_id:
+        found = next((a for a in agent_list if a["id"] == int(agent_id)), None)
+        if not found:
+            raise ToolError(f"No agent with id {agent_id}. Next: ask_user with options_from agents.")
+        return found
+    if len(agent_list) == 1:
+        return agent_list[0]
+    if not agent_list:
+        raise ToolError(
+            "There is no agent to run tests. Next: tell the user an admin must connect one (Settings -> Agents says how)."
+        )
+    names = ", ".join(f"{a['name']} (#{a['id']}, {a['status']})" for a in agent_list)
+    raise ToolError(f"Several agents can run it; ask the user which and give agent_id: {names}")
+
+
 async def propose_run(app: AppClient, args: dict) -> Proposal:
     suites = await app.get("/suites")
     suite = next((s for s in suites if s["id"] == int(args.get("suite_id") or 0)), None)
     if not suite:
-        raise ToolError(f"No suite with id {args.get('suite_id')}. Use list_suites.")
+        raise ToolError(f"No suite with id {args.get('suite_id')}. Next: list_items kind suites.")
     endpoints = {e["id"]: e for e in await app.get("/endpoints")}
     entries = []
     for line in args.get("endpoints") or []:
         endpoint = endpoints.get(int(line.get("endpoint_id") or 0))
         if not endpoint:
-            raise ToolError(f"No endpoint with id {line.get('endpoint_id')}. Use list_endpoints.")
+            raise ToolError(
+                f"No endpoint with id {line.get('endpoint_id')}. Next: ask_user with options_from endpoints."
+            )
         if endpoint["ai_only"]:
-            raise ToolError(f"Endpoint '{endpoint['name']}' is for the AI assistant only, not for test runs")
+            raise ToolError(
+                f"Endpoint '{endpoint['name']}' is for the AI assistant only, not for test runs. Next: ask_user with options_from endpoints."
+            )
         label = line.get("label") or ""
         label = "" if label == endpoint["name"] else label  # the endpoint's own name is shown anyway
         entries.append({"endpoint_id": endpoint["id"], "name": label, "fields": line.get("request_fields") or {}})
     if not entries:
         raise ToolError("Give at least one endpoint")
     when = args.get("when") or "now"
+    agent = choose_agent(await app.get("/agents/names"), args.get("agent_id"))
     body = {"name": args.get("name") or suite["name"], "suite_id": suite["id"], "entries": entries}
+    body["agent_id"] = agent["id"]
     body["notes"] = args.get("notes") or ""
     lines = [
         f"Suite: {suite['name']} (#{suite['id']})",
@@ -633,6 +882,12 @@ async def propose_run(app: AppClient, args: dict) -> Proposal:
             f"Endpoint: {endpoints[e['endpoint_id']]['name']}" + (f" · {e['name']}" if e["name"] else "")
             for e in entries
         ],
+        f"Agent: {agent['name']}"
+        + (
+            ""
+            if agent.get("status") in ("online", "busy", None)
+            else f" (⚠ {agent['status']}: the test waits until it is back)"
+        ),
     ]
     if when == "later":
         if not args.get("start_at"):
@@ -646,7 +901,7 @@ async def propose_run(app: AppClient, args: dict) -> Proposal:
         body["save_only"] = when == "save"
         lines.append("Starts: now" if when == "now" else "Saved for later (starts when someone presses Run)")
         path, title = "/runs", "Start run" if when == "now" else "Save run"
-    form_data = {k: body[k] for k in ("name", "suite_id", "notes", "entries")}
+    form_data = {k: body[k] for k in ("name", "suite_id", "notes", "entries", "agent_id")}
     # The New run window's "When to start": now, saved (for later) or later (planned).
     form_data["when"] = {"save": "saved", "later": "later"}.get(when, "now")
     if when == "later":
@@ -667,7 +922,7 @@ async def propose_endpoint(app: AppClient, args: dict) -> Proposal:
     if endpoint_id:
         current = next((e for e in await app.get("/endpoints") if e["id"] == int(endpoint_id)), None)
         if not current:
-            raise ToolError(f"No endpoint with id {endpoint_id}")
+            raise ToolError(f"No endpoint with id {endpoint_id}. Next: ask_user with options_from endpoints.")
         body = {**{k: current[k] for k in keys}, **body, "api_key": None}  # None = keep the stored key
     if not body.get("name") or not body.get("base_url"):
         raise ToolError("Give name and base_url")
@@ -693,7 +948,11 @@ async def propose_prompt_set(app: AppClient, args: dict) -> Proposal:
     }
     return Proposal(
         title="Create prompt set",
-        summary=[f"{len(prompts)} prompts", *[f"“{short(p, 80)}”" for p in prompts[:3]]],
+        summary=[
+            "Prompts as the AI wrote them: check them before you confirm",
+            f"{len(prompts)} prompts",
+            *[f"“{short(p, 80)}”" for p in prompts[:3]],
+        ],
         method="POST",
         path="/prompt-sets",
         body=body,
@@ -701,13 +960,77 @@ async def propose_prompt_set(app: AppClient, args: dict) -> Proposal:
     )
 
 
+# Plain names of what a path changes, for the card's own line.
+THINGS = {
+    "runs": "run",
+    "suites": "suite",
+    "endpoints": "endpoint",
+    "prompt-sets": "prompt set",
+    "schedules": "planned test",
+    "users": "user",
+    "groups": "group",
+    "agents": "agent",
+    "kubeconfigs": "kubeconfig",
+    "ca-certs": "trusted certificate",
+}
+VERBS = {"DELETE": "Deletes", "PUT": "Changes", "PATCH": "Changes", "POST": "Creates"}
+# Changes to who may do what, or to the whole app, get the red Confirm like deletes.
+SENSITIVE = re.compile(r"^/(users|groups|settings|agents|kubeconfigs)(/|$)")
+
+
+def describe_action(method: str, path: str) -> str:
+    """What a confirmed card does, from its method and path only: "Deletes run #5"."""
+    parts = [part for part in path.split("?")[0].split("/") if part]
+    if parts and parts[0] == "settings":
+        parts = parts[1:]
+        if parts and parts[0] in THINGS:
+            return describe_action(method, "/" + "/".join(parts))
+        return "Changes the settings" + (": " + " ".join(parts).replace("-", " ") if parts else "")
+    thing = THINGS.get(parts[0], parts[0].replace("-", " ")) if parts else "the app"
+    if len(parts) == 1:
+        return f"Creates a {thing}" if method == "POST" else f"{VERBS.get(method, method)} {thing}"
+    target = f"{thing} #{parts[1]}" if parts[1].isdigit() else f"{thing} {parts[1]}"
+    if thing == "run" and parts[2:] == ["cancel"]:
+        return f"Cancels {target} and every other run of its test that has not finished"
+    if thing == "run" and parts[2:] == ["run-again"]:
+        return f"Runs the whole test of {target} again"
+    if thing == "run" and parts[2:] == ["test"] and method == "DELETE":
+        return f"Deletes every run of the test of {target}, with all results"
+    if method == "DELETE" and len(parts) > 2:  # never hide that something is deleted
+        return f"Deletes {' '.join(parts[2:])} of {target}"
+    if len(parts) > 2:
+        action = " ".join(parts[2:]).replace("-", " ")
+        return f"{action[0].upper()}{action[1:]}s {target}" if len(parts) == 3 else f"{action.capitalize()}: {target}"
+    return f"{VERBS.get(method, method)} {target}"
+
+
+def is_dangerous(method: str, path: str) -> bool:
+    path = path.split("?")[0]
+    return method == "DELETE" or path.endswith("/cancel") or bool(SENSITIVE.search(path))
+
+
+NO_BASH = (
+    "The AI assistant can't add bash tasks. Tell the user to add the bash task themselves in "
+    "New run, under Other tasks; do not propose it again."
+)
+
+
+def has_bash_task(value: Any) -> bool:
+    """A task anywhere in a request body that runs a bash script."""
+    if isinstance(value, dict):
+        return value.get("tool") == "bash" or any(has_bash_task(v) for v in value.values())
+    if isinstance(value, list):
+        return any(has_bash_task(v) for v in value)
+    return False
+
+
 async def propose_change(app: AppClient, args: dict) -> Proposal:
     method = str(args.get("method", "")).upper()
-    path = "/" + str(args.get("path", "")).lstrip("/").removeprefix("api/")
     if method not in ("POST", "PUT", "PATCH", "DELETE"):
         raise ToolError("method must be POST, PUT, PATCH or DELETE (use the read tools to look)")
-    if BLOCKED_PATHS.search(path.split("?")[0]):
-        raise ToolError("This path is not available to the assistant")
+    if has_bash_task(args.get("body")):
+        raise ToolError(NO_BASH)
+    path = checked_path(args.get("path"))
     if method == "DELETE":  # say so now instead of a card that ends in "403" (the API checks again anyway)
         role = (await app.get("/auth/me")).get("role")
         if role != "admin":
@@ -719,14 +1042,37 @@ async def propose_change(app: AppClient, args: dict) -> Proposal:
         found = await app.call("GET", path.split("?")[0])
         if found.status_code == 404:
             raise ToolError(f"{path} does not exist (any more). Read the current list with a tool and try again.")
+    body = args.get("body")
     return Proposal(
         title=args.get("title") or f"{method} {path}",
         summary=[args.get("summary") or ""],
         method=method,
         path=path,
-        body=args.get("body"),
-        danger=method == "DELETE" or path.endswith("/cancel"),
+        body=body,
+        danger=is_dangerous(method, path) or await moves_endpoint(app, method, path, body),
+        facts=body_facts(body, await group_names(app, body)),
     )
+
+
+ENDPOINT_PATH = re.compile(r"^/endpoints/(\d+)$")
+
+
+async def moves_endpoint(app: AppClient, method: str, path: str, body: Any) -> bool:
+    """A change of a saved endpoint's address: its requests (and its key) go somewhere else."""
+    found = ENDPOINT_PATH.match(path.split("?")[0])
+    if method not in ("PUT", "PATCH") or not found or not isinstance(body, dict) or "base_url" not in body:
+        return False
+    saved = next((e for e in await app.get("/endpoints") if e.get("id") == int(found.group(1))), None)
+    return saved is None or str(body["base_url"]).rstrip("/") != str(saved.get("base_url", "")).rstrip("/")
+
+
+async def group_names(app: AppClient, body: Any) -> dict[int, str]:
+    if not isinstance(body, dict) or not isinstance(body.get("group_ids"), list):
+        return {}
+    try:
+        return {g["id"]: g["name"] for g in await app.get("/groups")}
+    except Exception:
+        return {}  # the card then shows the numbers
 
 
 # ------------------------------------------------------------------ the list
@@ -756,25 +1102,47 @@ INT = {"type": "integer"}
 STR = {"type": "string"}
 BOOL = {"type": "boolean"}
 
+
+async def list_items(app: AppClient, args: dict) -> Any:
+    """One tool for every list (MCP: fewer, broader tools are easier for a small model to choose from)."""
+    kind = args.get("kind")
+    if kind not in LISTS:
+        raise ToolError(f"Unknown kind. Next: list_items with kind one of: {', '.join(LISTS)}")
+    return await LISTS[kind](app, args)
+
+
+LISTS = {
+    "runs": list_runs,
+    "suites": list_suites,
+    "endpoints": list_endpoints,
+    "prompt_sets": list_prompt_sets,
+    "system_prompts": list_system_prompts,
+    "planned_tests": list_planned_tests,
+}
+
 TOOLS = [
     Tool(
-        "list_runs",
-        "Runs, newest first, with each run's best level.",
+        "list_items",
+        "List runs (newest first, each with its best level), suites, endpoints, prompt sets (built-in first), "
+        "system prompts (built-in first) or planned tests.",
         obj(
             {
-                "search": {**STR, "description": "words in the name, label or model"},
+                "kind": {**STR, "enum": list(LISTS)},
+                "search": {**STR, "description": "runs and suites: words in the name"},
                 "status": {
                     **STR,
                     "enum": ["queued", "running", "paused", "saved", "completed", "failed", "cancelled"],
+                    "description": "runs only",
                 },
-                "suite_id": INT,
-                "endpoint_id": INT,
-                "limit": {**INT, "description": "default 20"},
-                "oldest_first": {**BOOL, "description": "true for the oldest runs"},
-            }
+                "suite_id": {**INT, "description": "runs only"},
+                "endpoint_id": {**INT, "description": "runs only"},
+                "limit": {**INT, "description": "runs only, default 20"},
+                "oldest_first": {**BOOL, "description": "runs only"},
+            },
+            ["kind"],
         ),
         "read",
-        list_runs,
+        list_items,
     ),
     Tool(
         "get_run",
@@ -797,10 +1165,7 @@ TOOLS = [
         "read",
         compare_runs,
     ),
-    Tool("list_suites", "Test suites with their main settings.", obj({"search": STR}), "read", list_suites),
     Tool("get_suite", "One suite's settings.", obj({"suite_id": INT}, ["suite_id"]), "read", get_suite),
-    Tool("list_endpoints", "Endpoints (API keys are never shown).", obj({}), "read", list_endpoints),
-    Tool("list_prompt_sets", "Saved prompt sets.", obj({}), "read", list_prompt_sets),
     Tool(
         "get_prompt_set",
         "One prompt set and its first prompts.",
@@ -808,7 +1173,6 @@ TOOLS = [
         "read",
         get_prompt_set,
     ),
-    Tool("list_planned_tests", "Planned tests.", obj({}), "read", list_planned_tests),
     Tool("get_suite_defaults", "Settings of a new suite.", obj({}), "read", get_suite_defaults),
     Tool(
         "app_help",
@@ -868,6 +1232,7 @@ TOOLS = [
                     ),
                 },
                 "notes": STR,
+                "agent_id": {**INT, "description": "the agent that runs it; needed when there are several"},
                 "when": {**STR, "enum": ["now", "save", "later"]},
                 "start_at": STR,
                 "repeat": {**STR, "enum": ["once", "hourly", "daily", "weekly", "custom"]},
@@ -909,7 +1274,7 @@ TOOLS = [
     ),
     Tool(
         "propose_change",
-        'Propose another change, for example PATCH /runs/5 {"name": ...} or {"notes": ...}, POST /runs/5/cancel, /runs/5/run-again, /runs/5/start, /runs/5/continue, /suites/3/clone, PATCH /schedules/2 {"enabled": false}, DELETE /runs/5 (admin only).',
+        'Propose another change, for example PATCH /runs/5 {"name": ...} or {"notes": ...}, POST /runs/5/cancel (the whole test), /runs/5/run-again, /runs/5/start, /runs/5/continue, /suites/3/clone, PATCH /schedules/2 {"enabled": false}, DELETE /runs/5 (admin only).',
         obj(
             {
                 "title": {**STR, "description": "short, for example 'Rename run'"},
@@ -926,17 +1291,28 @@ TOOLS = [
     ),
     Tool(
         "ask_user",
-        "Ask one question with 2-5 clickable options, recommended first. Use it for every choice.",
+        "Ask one question with 2-5 clickable options, recommended first. Use it for every choice. To pick an "
+        "endpoint, suite, prompt set, system prompt or agent, give options_from instead of options: the app fills in the real list.",
         obj(
             {
                 "question": STR,
                 "options": {
                     "type": "array",
-                    "items": obj({"label": STR, "explanation": STR}, ["label"]),
+                    "items": obj(
+                        {
+                            "label": STR,
+                            "explanation": STR,
+                            "id": {**INT, "description": "the item's id, when it is one"},
+                        },
+                        ["label"],
+                    ),
                 },
                 "multiple": {**BOOL, "description": "more than one option may be chosen"},
+                "options_from": {**STR, "enum": list(CHOICE_LISTS)},
+                "ids": {"type": "array", "items": INT, "description": "with options_from: only these"},
+                "recommended_id": {**INT, "description": "with options_from: your pick, shown first"},
             },
-            ["question", "options"],
+            ["question"],
         ),
         "ui",
     ),
@@ -947,6 +1323,21 @@ TOOLS = [
         "ui",
     ),
     Tool("start_new_chat", "Start a new, empty chat (only when the user asks).", obj({}), "ui"),
+    Tool(
+        "update_todo_list",
+        "Show the user your plan as a checklist (requests with 3 or more steps). Send the whole list each time, "
+        "with done: true for the finished steps.",
+        obj(
+            {
+                "steps": {
+                    "type": "array",
+                    "items": obj({"text": STR, "done": BOOL}, ["text"]),
+                }
+            },
+            ["steps"],
+        ),
+        "ui",
+    ),
 ]
 
 BY_NAME = {tool.name: tool for tool in TOOLS}

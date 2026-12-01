@@ -2,25 +2,29 @@
 
 import asyncio
 import logging
-from datetime import datetime
+import os
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.openapi.docs import get_swagger_ui_html
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import config, engines, vllm_metrics
+from . import agent_api, ai, config, engines, vllm_metrics
+from .agent_api import MAX_BODY_BYTES
 from .api import router
-from . import ai
-from .auth import create_initial_admin
-from .builtin_prompts import seed_builtin_sets, seed_builtin_suites
-from .scheduling import fill_schedule_crons
+from .auth import ReaderUser, create_initial_admin
+from .builtin_prompts import seed_builtin_sets, seed_builtin_suites, seed_builtin_system_prompts
 from .db import SessionLocal, Suite, cap_names, now, upgrade_schema
-from .runner import manager
-from .scheduling import scheduler_loop
+from .dispatch import dispatcher
+from .scheduling import fill_schedule_crons, scheduler_loop
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
@@ -64,7 +68,7 @@ EXAMPLE_SUITE = {
 
 def upgrade_suites() -> None:
     """Bring suites saved by older versions up to date:
-      - the built-in engine was removed in 0.3: such suites switch to AIPerf
+      - the built-in engine was removed in 0.1.3: such suites switch to AIPerf
       - the server-metrics choice (config.vllm) replaced scrape_interval_s
     Past runs are not changed; they keep the settings they ran with."""
     with SessionLocal() as db:
@@ -119,6 +123,7 @@ def move_prompts_to_sets() -> int:
     Built-in single prompts of an unreleased test build (column "locked" set) map to the built-in
     set of the same benchmark. Returns how many prompts were moved."""
     from sqlalchemy import inspect, text
+
     from .db import PromptSet, engine
 
     columns = {c["name"] for c in inspect(engine).get_columns("prompts")}
@@ -170,6 +175,7 @@ def move_prompts_to_sets() -> int:
 def encrypt_plain_secrets() -> int:
     """Secrets saved by older versions are plain text: encrypt them once. Returns how many."""
     from sqlalchemy import text
+
     from . import secret_box
     from .db import AppSetting
 
@@ -202,6 +208,7 @@ def report_unreadable_secrets() -> list[str]:
     """Log once at start-up which stored secrets cannot be decrypted with the current
     ENCRYPTION_KEY, naming each endpoint (never the value). Returns the names, for tests."""
     from sqlalchemy import text
+
     from . import secret_box
     from .db import AppSetting
 
@@ -236,6 +243,7 @@ async def lifespan(_: FastAPI):
         )
     create_initial_admin()  # only on the very first start; then the database decides
     seed_builtin_sets()  # MT-Bench and HumanEval prompt sets (locked, can be cloned)
+    seed_builtin_system_prompts()  # "Helpful assistant" (locked, can be cloned)
     move_prompts_to_sets()  # single saved prompts of older versions become 1-prompt sets
     fill_schedule_crons()  # repeating planned tests of older versions get their cron
     seed_builtin_suites()  # easy MT-Bench and HumanEval suites (locked, can be cloned)
@@ -245,7 +253,7 @@ async def lifespan(_: FastAPI):
         if not db.scalar(select(Suite.id).limit(1)):
             db.add(Suite(**EXAMPLE_SUITE))
             db.commit()
-    await manager.start()
+    await dispatcher.start()
     scheduler = asyncio.create_task(scheduler_loop())  # starts planned tests when their time comes
     yield
     scheduler.cancel()
@@ -264,6 +272,81 @@ CONTENT_SECURITY_POLICY = (
 NO_CSP_PATHS = ("/api/docs", "/docs/oauth2-redirect", "/redoc")
 
 
+class BodyLimit:
+    """Refuses request bodies over MAX_BODY_BYTES, counted as they arrive (a Content-Length can be
+    missing or wrong). Plain ASGI, like SecurityHeaders."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        length = dict(scope.get("headers") or []).get(b"content-length", b"0")
+        if not length.isdigit() or int(length) > MAX_BODY_BYTES:
+            response = JSONResponse({"detail": "The request is too large"}, status_code=413)
+            await response(scope, receive, send)
+            return
+        received = 0
+
+        async def counting_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > MAX_BODY_BYTES:
+                    raise StarletteHTTPException(413, "The request is too large")
+            return message
+
+        await self.app(scope, counting_receive, send)
+
+
+CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+REFUSED_FETCH_SITES = {b"cross-site", b"same-site"}
+
+
+def own_hosts(headers: dict) -> set[str]:
+    """Host names (with port) this app is reached by: the Host header, a proxy's X-Forwarded-Host
+    and PUBLIC_URL."""
+    hosts = {headers.get(b"host", b"").decode("latin-1").lower()}
+    hosts |= {h.strip().lower() for h in headers.get(b"x-forwarded-host", b"").decode("latin-1").split(",")}
+    public_url = os.getenv("PUBLIC_URL", "").strip()
+    if public_url:
+        hosts.add(urlsplit(public_url).netloc.lower())
+    return hosts - {""}
+
+
+def from_another_site(headers: dict) -> bool:
+    """A browser request made by another website's page (a forged change). Browsers say so in
+    Sec-Fetch-Site; older ones are checked by Origin. Scripts, curl and agents send neither."""
+    fetch_site = headers.get(b"sec-fetch-site")
+    if fetch_site is not None:
+        return fetch_site in REFUSED_FETCH_SITES
+    origin = headers.get(b"origin")
+    if not origin:
+        return False
+    return urlsplit(origin.decode("latin-1")).netloc.lower() not in own_hosts(headers)
+
+
+class SameSiteChanges:
+    """Refuses API changes (POST, PUT, PATCH, DELETE) sent by another website's page: the sign-in
+    cookie would go with them. Plain ASGI, like SecurityHeaders."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        is_api_change = (
+            scope["type"] == "http" and scope["method"] in CHANGING_METHODS and scope["path"].startswith("/api/")
+        )
+        if is_api_change and from_another_site(dict(scope.get("headers") or [])):
+            response = JSONResponse({"detail": "Changes from another website are refused"}, status_code=403)
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
 class SecurityHeaders:
     """Adds the browser security headers to every response. Plain ASGI (not BaseHTTPMiddleware), so
     the streamed AI answers pass through unchanged."""
@@ -273,7 +356,8 @@ class SecurityHeaders:
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
-            return await self.app(scope, receive, send)
+            await self.app(scope, receive, send)
+            return
         extra = [
             (b"x-content-type-options", b"nosniff"),
             (b"x-frame-options", b"DENY"),
@@ -296,9 +380,12 @@ app = FastAPI(
     title="TokenRidge",
     version=config.APP_VERSION,
     lifespan=lifespan,
-    docs_url="/api/docs",
-    openapi_url="/api/openapi.json",
+    # The API description is served below, only to signed-in users (it lists every route).
+    docs_url=None,
+    openapi_url=None,
 )
+app.add_middleware(BodyLimit)
+app.add_middleware(SameSiteChanges)
 app.add_middleware(SecurityHeaders)
 app.add_middleware(
     SessionMiddleware,
@@ -308,17 +395,41 @@ app.add_middleware(
     same_site="lax",
     https_only=config.COOKIE_SECURE,
 )
+# Responses over 1 KB are sent compressed when the browser asks for it (the app code from about
+# 1.4 MB to 0.4 MB). Starlette never compresses event streams, so the AI assistant still streams.
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.include_router(router)
 app.include_router(ai.router)
+app.include_router(agent_api.router)
+
+
+@app.get("/api/openapi.json", include_in_schema=False)
+def openapi_description(_: ReaderUser):
+    return app.openapi()
+
+
+@app.get("/api/docs", include_in_schema=False)
+def api_docs(_: ReaderUser):
+    return get_swagger_ui_html(openapi_url="/api/openapi.json", title="TokenRidge API")
 
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "database": "sqlite" if config.DATABASE_URL.startswith("sqlite") else "postgresql"}
+    return {"ok": True}  # signed-in users see the database type on the About page
+
+
+class LongCacheStaticFiles(StaticFiles):
+    """The built app files: their names carry the build's hash, so a new version has new names and the
+    browser may keep these for a year. index.html (which names them) is always checked again."""
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
 
 
 if STATIC_DIR.exists():
-    app.mount("/assets", StaticFiles(directory=STATIC_DIR / "assets"), name="assets")
+    app.mount("/assets", LongCacheStaticFiles(directory=STATIC_DIR / "assets"), name="assets")
 
     @app.get("/{path:path}", include_in_schema=False)
     def spa(path: str):

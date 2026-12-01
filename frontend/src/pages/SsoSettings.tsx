@@ -1,7 +1,8 @@
 // Settings -> SSO sign-in: OpenID Connect settings. Environment variables win over this page.
 import { FormEvent, useState } from "react";
 import { api } from "../api";
-import { CopyButton, ErrorBox, Field, Info, useLoad } from "../components";
+import { ErrorBox, Field, Info, useAction, useLoad } from "../components";
+import { Button } from "@/components/ui/button";
 
 export type SsoSettings = {
   enabled: boolean;
@@ -23,7 +24,7 @@ export type SsoSettings = {
 
 export function SsoCard({ settings, onSaved }: { settings: SsoSettings; onSaved: (message: string) => void }) {
   const [form, setForm] = useState({ ...settings, client_secret: "" });
-  const [error, setError] = useState("");
+  const action = useAction();
   const [test, setTest] = useState<{ ok: boolean; error?: string; issuer?: string; url: string } | null>(null);
   const isLocked = (key: string) => settings.locked.includes(key);
   const set = (key: string, value: unknown) => setForm({ ...form, [key]: value });
@@ -42,7 +43,6 @@ export function SsoCard({ settings, onSaved }: { settings: SsoSettings; onSaved:
 
   async function save(event: FormEvent) {
     event.preventDefault();
-    setError("");
     const body: Record<string, unknown> = {};
     for (const key of [
       "enabled",
@@ -58,12 +58,8 @@ export function SsoCard({ settings, onSaved }: { settings: SsoSettings; onSaved:
     ]) {
       if (!isLocked(key)) body[key] = form[key as keyof typeof form];
     }
-    try {
-      await api("/settings/sso", "PUT", body);
-      onSaved("SSO settings saved.");
-    } catch (e) {
-      setError((e as Error).message);
-    }
+    const ok = await action.run(() => api("/settings/sso", "PUT", body));
+    if (ok) onSaved("SSO settings saved.");
   }
   async function runTest() {
     setTest(null);
@@ -76,7 +72,7 @@ export function SsoCard({ settings, onSaved }: { settings: SsoSettings; onSaved:
 
   return (
     <form className="card stack" onSubmit={save}>
-      <ErrorBox error={error} />
+      <ErrorBox error={action.error} />
       {settings.locked.length > 0 && (
         <div className="muted small">
           {settings.locked.length} setting{settings.locked.length === 1 ? " comes" : "s come"} from environment
@@ -187,10 +183,10 @@ export function SsoCard({ settings, onSaved }: { settings: SsoSettings; onSaved:
           </div>
         ))}
       <div className="row justify-end">
-        <button type="button" onClick={runTest}>
+        <Button variant="outline" type="button" onClick={runTest}>
           Test connection
-        </button>
-        <button className="primary">Save SSO settings</button>
+        </Button>
+        <Button>Save SSO settings</Button>
       </div>
     </form>
   );

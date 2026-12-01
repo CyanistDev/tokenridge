@@ -1,12 +1,13 @@
 // Planned tests: suites scheduled to start later, once or repeating.
 import { FormEvent, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 import { api, can } from "../api";
 import { fmtDate } from "../format";
 import { PlannedTest, User } from "../types";
-import { Column, DataTable, ErrorBox, MassDelete, Modal, useDialog, useLoad } from "../components";
+import { Column, DataTable, ErrorBox, MassDelete, Modal, useAction, useDialog, useLoad } from "../components";
 import { defaultStartTime, Repeat, REPEAT_LABELS, RepeatPicker, toLocalInput } from "../components/RepeatPicker";
 import { useAiPage } from "../ai";
+import { Button } from "@/components/ui/button";
 
 /** Edit window: a new start time and repeat. The suite, endpoints and name stay as planned. */
 function EditTimes({ test, onClose, onSaved }: { test: PlannedTest; onClose: () => void; onSaved: () => void }) {
@@ -16,20 +17,18 @@ function EditTimes({ test, onClose, onSaved }: { test: PlannedTest; onClose: () 
   );
   const [repeat, setRepeat] = useState<Repeat>(test.repeat);
   const [cron, setCron] = useState(test.repeat === "custom" ? test.cron : "");
-  const [error, setError] = useState("");
+  const action = useAction();
   async function submit(event: FormEvent) {
     event.preventDefault();
-    try {
-      await api(`/schedules/${test.id}`, "PUT", { run_at: new Date(startAt).toISOString(), repeat, cron });
-      onSaved();
-    } catch (e) {
-      setError((e as Error).message);
-    }
+    const ok = await action.run(() =>
+      api(`/schedules/${test.id}`, "PUT", { run_at: new Date(startAt).toISOString(), repeat, cron }),
+    );
+    if (ok) onSaved();
   }
   return (
     <Modal title={`Edit "${test.name}"`} onClose={onClose}>
       <form className="stack" onSubmit={submit}>
-        <ErrorBox error={error} />
+        <ErrorBox error={action.error} />
         <div className="muted small">
           Change when it starts and how it repeats. Saving plans it again (also a paused or finished test); the suite
           and endpoints stay.
@@ -45,10 +44,10 @@ function EditTimes({ test, onClose, onSaved }: { test: PlannedTest; onClose: () 
           />
         </div>
         <div className="modal-foot">
-          <button type="button" onClick={onClose}>
+          <Button variant="outline" type="button" onClick={onClose}>
             Cancel
-          </button>
-          <button className="primary">Save</button>
+          </Button>
+          <Button>Save</Button>
         </div>
       </form>
     </Modal>
@@ -70,6 +69,8 @@ export function PlannedPage({ user }: { user: User }) {
   useAiPage("Planned tests");
   const dialog = useDialog();
   const canEdit = can(user, "tester");
+  // Testers delete only the planned tests they made; admins delete any.
+  const canDelete = (test: PlannedTest) => can(user, "admin") || test.created_by === user.username;
   const [ticked, setTicked] = useState<Set<string | number>>(new Set()); // rows ticked for Delete selected
   const [editing, setEditing] = useState<PlannedTest | null>(null);
   const upcoming = (data ?? []).filter((p) => p.enabled);
@@ -114,11 +115,11 @@ export function PlannedPage({ user }: { user: User }) {
             key: "run_at",
             label: "Next start",
             value: (p) => p.run_at,
-            filterText: (p) => fmtDate(p.run_at),
+            filterText: (p) => fmtDate(p.run_at, "minutes"),
             className: "error-cell",
             render: (p) => (
               <>
-                {fmtDate(p.run_at)}
+                {fmtDate(p.run_at, "minutes")}
                 <div className="muted small">{timeUntil(p.run_at)}</div>
               </>
             ),
@@ -186,6 +187,7 @@ export function PlannedPage({ user }: { user: User }) {
           </>
         ),
       },
+      { key: "agent", label: "Agent", value: (p) => p.agent_name || "—", wrap: true },
       {
         key: "last_run_at",
         label: "Last started",
@@ -217,12 +219,24 @@ export function PlannedPage({ user }: { user: User }) {
         render: (p) =>
           canEdit && (
             <div className="row justify-end">
-              <button onClick={() => setEditing(p)}>Edit</button>
-              {p.enabled && <button onClick={() => setEnabled(p, false)}>Pause</button>}
-              {!p.enabled && p.state === "paused" && <button onClick={() => setEnabled(p, true)}>Resume</button>}
-              <button className="danger" onClick={() => remove(p)}>
-                Delete
-              </button>
+              <Button variant="outline" onClick={() => setEditing(p)}>
+                Edit
+              </Button>
+              {p.enabled && (
+                <Button variant="outline" onClick={() => setEnabled(p, false)}>
+                  Pause
+                </Button>
+              )}
+              {!p.enabled && p.state === "paused" && (
+                <Button variant="outline" onClick={() => setEnabled(p, true)}>
+                  Resume
+                </Button>
+              )}
+              {canDelete(p) && (
+                <Button variant="danger" onClick={() => remove(p)}>
+                  Delete
+                </Button>
+              )}
             </div>
           ),
       },
@@ -267,7 +281,7 @@ export function PlannedPage({ user }: { user: User }) {
             <MassDelete
               what="planned test"
               items={(data ?? [])
-                .filter((x) => ticked.has(x.id))
+                .filter((x) => ticked.has(x.id) && canDelete(x))
                 .map((x) => ({ id: x.id, label: `#${x.id}-${x.name}` }))}
               remove={(id) => api(`/schedules/${id}`, "DELETE")}
               onDone={() => {

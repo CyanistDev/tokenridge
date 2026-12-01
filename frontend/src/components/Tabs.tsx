@@ -1,5 +1,6 @@
 // Page tabs kept in the address hash.
 import { ReactNode, useState } from "react";
+import { Tabs as TabsRoot, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 /**
  * The tab shown on a page, kept in the address hash ("#groups") so links and reloads open it.
@@ -17,7 +18,7 @@ export function useHashTab<T extends string>(ids: readonly T[], fallback: T | nu
   return [tab, choose];
 }
 
-/** A row of page tabs (`.tabs`): one button per tab, the active one marked. Pair with useHashTab. */
+/** A row of page tabs (shadcn/ui Tabs): one trigger per tab, the active one raised. Pair with useHashTab. */
 export function Tabs<T extends string>({
   tabs,
   active,
@@ -30,21 +31,16 @@ export function Tabs<T extends string>({
   label?: string;
 }) {
   return (
-    <div className="tabs" role="tablist" aria-label={label}>
-      {tabs
-        .filter((t) => !t.hidden)
-        .map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            role="tab"
-            aria-selected={active === t.id}
-            className={active === t.id ? "active" : ""}
-            onClick={() => onChange(t.id)}
-          >
-            {t.label}
-          </button>
-        ))}
-    </div>
+    <TabsRoot value={active ?? ""} onValueChange={(id) => onChange(id as T)} className="page-tabs mb-3">
+      <TabsList aria-label={label} className="h-auto flex-wrap">
+        {tabs
+          .filter((t) => !t.hidden)
+          .map((t) => (
+            <TabsTrigger key={t.id} value={t.id} className="px-3 py-1.5 data-[state=active]:bg-card">
+              {t.label}
+            </TabsTrigger>
+          ))}
+      </TabsList>
+    </TabsRoot>
   );
 }

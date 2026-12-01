@@ -1,5 +1,14 @@
 // The list table used by every list: sort, filter, pager, tick boxes, set rows (TanStack Table).
-import { Fragment, ReactNode, useMemo, useState } from "react";
+import {
+  Fragment,
+  PointerEvent as ReactPointerEvent,
+  ReactNode,
+  RefObject,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ColumnDef,
   ExpandedState,
@@ -12,6 +21,15 @@ import {
 } from "@tanstack/react-table";
 import { Modal } from "./Modal";
 import { SearchSelect } from "./SearchSelect";
+import { Columns3 } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 
 // ---------------------------------------------------------------- sortable, filterable table
 
@@ -29,6 +47,8 @@ export type Column<T> = {
   noFilter?: boolean; // no filter box (e.g. a checkbox column)
   noSort?: boolean;
   stop?: boolean; // clicks in this cell do not open the row
+  /** The user can show or hide this column with the Columns menu; the value is its default. */
+  pick?: "shown" | "hidden";
 };
 
 /**
@@ -75,26 +95,39 @@ function Pager({
         {total === 0 ? "0 rows" : `${first + 1}–${size ? Math.min(first + size, total) : total} of ${total}`}
       </span>
       <span className="row gap-4">
-        <button type="button" onClick={() => onPage(0)} disabled={page === 0} aria-label="First page">
+        <Button variant="outline" type="button" onClick={() => onPage(0)} disabled={page === 0} aria-label="First page">
           «
-        </button>
-        <button type="button" onClick={() => onPage(page - 1)} disabled={page === 0} aria-label="Previous page">
+        </Button>
+        <Button
+          variant="outline"
+          type="button"
+          onClick={() => onPage(page - 1)}
+          disabled={page === 0}
+          aria-label="Previous page"
+        >
           ‹
-        </button>
+        </Button>
         <span className="muted">
           Page {page + 1} of {pageCount}
         </span>
-        <button type="button" onClick={() => onPage(page + 1)} disabled={page >= pageCount - 1} aria-label="Next page">
+        <Button
+          variant="outline"
+          type="button"
+          onClick={() => onPage(page + 1)}
+          disabled={page >= pageCount - 1}
+          aria-label="Next page"
+        >
           ›
-        </button>
-        <button
+        </Button>
+        <Button
+          variant="outline"
           type="button"
           onClick={() => onPage(pageCount - 1)}
           disabled={page >= pageCount - 1}
           aria-label="Last page"
         >
           »
-        </button>
+        </Button>
       </span>
     </div>
   );
@@ -132,6 +165,193 @@ function savedPageSize(storageKey: string | undefined, sizes: number[]): number 
   } catch {
     return sizes[0];
   }
+}
+
+// ─── Column picker ──────────────────────────────────────────────────────────
+
+/** Columns shown in a list; the user's choices are remembered per list in this browser. */
+function useShownColumns<T>(columns: Column<T>[], storageKey: string | undefined) {
+  const [choices, setChoices] = useState<Record<string, boolean>>(() => savedColumnChoices(storageKey));
+  const isShown = (column: Column<T>) => !column.pick || (choices[column.key] ?? column.pick === "shown");
+  const setShown = (key: string, show: boolean) => {
+    const next = { ...choices, [key]: show };
+    setChoices(next);
+    try {
+      if (storageKey) localStorage.setItem(`columns:${storageKey}`, JSON.stringify(next));
+    } catch {
+      /* not remembered */
+    }
+  };
+  // The same array until the columns or the choices change: a new one on every render makes TanStack
+  // rebuild its rows and reset the opened rows, which renders the table again, without end.
+  const shown = useMemo(() => columns.filter(isShown), [columns, choices]);
+  return { shown, isShown, setShown };
+}
+
+function savedColumnChoices(storageKey: string | undefined): Record<string, boolean> {
+  try {
+    const text = storageKey ? localStorage.getItem(`columns:${storageKey}`) : null;
+    return text ? JSON.parse(text) : {};
+  } catch {
+    return {};
+  }
+}
+
+/** "Columns" menu: a tick per column the user can show or hide. */
+function ColumnPicker<T>({
+  columns,
+  isShown,
+  onChange,
+}: {
+  columns: Column<T>[];
+  isShown: (column: Column<T>) => boolean;
+  onChange: (key: string, show: boolean) => void;
+}) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button variant="ghost" size="sm" title="Choose the columns of this list">
+          <Columns3 />
+          Columns
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        <DropdownMenuLabel>Show columns</DropdownMenuLabel>
+        {columns.map((column) => (
+          <DropdownMenuCheckboxItem
+            key={column.key}
+            checked={isShown(column)}
+            onCheckedChange={(show) => onChange(column.key, show)}
+            onSelect={(e) => e.preventDefault()}
+          >
+            {typeof column.label === "string" ? column.label : column.key}
+          </DropdownMenuCheckboxItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+// ─── Column widths ──────────────────────────────────────────────────────────
+
+/** The narrowest a column gets while the user sets widths by hand. */
+export const MIN_COLUMN_PX = 64;
+
+/** The open and tick-box columns keep their own width; only the data columns share the rest. */
+const isFixedColumn = (key: string) => key === "expand" || key === "select";
+
+type HandWidths = {
+  /** Each data column's share of the room left after the fixed columns (they add up to 1). */
+  shares: Record<string, number>;
+  /** Pixel width of each fixed column, and the narrowest each data column may get. */
+  fixed: Record<string, number>;
+  minimums: Record<string, number>;
+};
+
+/**
+ * Widths the user sets by dragging a header edge. Kept as shares of the list's width, so the
+ * columns follow the window: every time the list box changes width, the pixel widths are worked
+ * out again. null = automatic widths. Kept only while the page is open; a hidden or shown column
+ * resets it.
+ */
+function useColumnWidths(keys: string[], table: RefObject<HTMLTableElement | null>) {
+  const [hand, setHand] = useState<HandWidths | null>(null);
+  const [forKeys, setForKeys] = useState(keys.join());
+  if (forKeys !== keys.join()) {
+    setForKeys(keys.join());
+    setHand(null);
+  }
+  const boxWidth = useBoxWidth(table, hand !== null);
+
+  const startDrag = (key: string, event: ReactPointerEvent) => {
+    const box = table.current?.parentElement?.clientWidth ?? 0;
+    const start = [...(table.current?.tHead?.rows[0]?.cells ?? [])].map((c) => c.getBoundingClientRect().width);
+    if (!box || start.length !== keys.length || isFixedColumn(key)) return;
+    const startOf = Object.fromEntries(keys.map((k, i) => [k, start[i]]));
+    const fixed = Object.fromEntries(keys.filter(isFixedColumn).map((k) => [k, startOf[k]]));
+    const minimums = Object.fromEntries(keys.map((k) => [k, Math.min(MIN_COLUMN_PX, startOf[k])]));
+    const room = box - Object.values(fixed).reduce((sum, w) => sum + w, 0);
+    const others = keys.filter((k) => k !== key && !isFixedColumn(k));
+    const othersStart = others.reduce((sum, k) => sum + startOf[k], 0);
+    const othersMin = others.reduce((sum, k) => sum + minimums[k], 0);
+    const fromX = event.clientX;
+    const move = (e: PointerEvent) => {
+      // The dragged column follows the mouse; the others share what is left as they did before.
+      const width = Math.min(
+        Math.max(minimums[key], startOf[key] + e.clientX - fromX),
+        Math.max(room - othersMin, minimums[key]),
+      );
+      const left = Math.max(room - width, 0);
+      const shares = Object.fromEntries([
+        [key, width / room],
+        ...others.map((k) => [k, othersStart ? ((startOf[k] / othersStart) * left) / room : 0]),
+      ]);
+      setHand({ shares, fixed, minimums });
+    };
+    const stop = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", stop);
+      document.body.classList.remove("col-resizing");
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", stop);
+    document.body.classList.add("col-resizing");
+  };
+
+  const pixels = hand && boxWidth ? columnPixels(keys, hand, boxWidth) : null;
+  return { pixels, startDrag, reset: () => setHand(null) };
+}
+
+/** Pixel width of every column for a list box this wide (never below a column's minimum). */
+function columnPixels(keys: string[], hand: HandWidths, box: number): Record<string, number> {
+  const room = box - Object.values(hand.fixed).reduce((sum, w) => sum + w, 0);
+  return Object.fromEntries(
+    keys.map((k) => [
+      k,
+      isFixedColumn(k) ? hand.fixed[k] : Math.max(hand.minimums[k], Math.floor((hand.shares[k] ?? 0) * room)),
+    ]),
+  );
+}
+
+/** Inner width of the list box around the table, followed while `active`. */
+function useBoxWidth(table: RefObject<HTMLTableElement | null>, active: boolean): number {
+  const [width, setWidth] = useState(0);
+  useEffect(() => {
+    const box = table.current?.parentElement;
+    if (!active || !box) return;
+    const observer = new ResizeObserver(() => setWidth(box.clientWidth));
+    observer.observe(box);
+    setWidth(box.clientWidth);
+    return () => observer.disconnect();
+  }, [active, table]);
+  return width;
+}
+
+const tableWidth = (pixels: Record<string, number>) => Math.round(Object.values(pixels).reduce((sum, w) => sum + w, 0));
+
+/** The drag handle on a header cell's right edge. */
+function ResizeHandle({ onStart, onReset }: { onStart: (e: ReactPointerEvent) => void; onReset: () => void }) {
+  // A double-click is seen here: the drag start stops the browser's own dblclick event.
+  const lastDown = useRef(0);
+  return (
+    <span
+      className="col-resize"
+      aria-hidden="true"
+      title="Drag to change the width. Double-click: automatic widths"
+      onPointerDown={(e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        const now = Date.now();
+        if (now - lastDown.current < 400) {
+          lastDown.current = 0;
+          return onReset();
+        }
+        lastDown.current = now;
+        onStart(e);
+      }}
+      onClick={(e) => e.stopPropagation()}
+    />
+  );
 }
 
 // ─── Selection and mass delete ──────────────────────────────────────────────
@@ -180,9 +400,10 @@ export function MassDelete({
   }
   return (
     <>
-      <button
+      <Button
+        variant="danger"
         type="button"
-        className="danger"
+
         disabled={!items.length}
         onClick={() => {
           setProblems([]);
@@ -190,7 +411,7 @@ export function MassDelete({
         }}
       >
         Delete selected{items.length > 0 && ` (${items.length})`}
-      </button>
+      </Button>
       {open && (
         <Modal title={`Delete ${what}s`} onClose={() => !busy && setOpen(false)}>
           <div className="stack">
@@ -216,13 +437,13 @@ export function MassDelete({
               </>
             )}
             <div className="modal-foot">
-              <button type="button" disabled={busy} onClick={() => setOpen(false)}>
+              <Button variant="outline" type="button" disabled={busy} onClick={() => setOpen(false)}>
                 {problems.length ? "Close" : "Cancel"}
-              </button>
+              </Button>
               {!problems.length && (
-                <button type="button" className="primary danger-fill" disabled={busy} onClick={confirm}>
+                <Button variant="destructive" type="button" disabled={busy} onClick={confirm}>
                   {busy ? "Deleting…" : "Confirm delete"}
-                </button>
+                </Button>
               )}
             </div>
           </div>
@@ -236,7 +457,7 @@ export function MassDelete({
 
 export function DataTable<T>({
   rows,
-  columns,
+  columns: allColumns,
   rowKey,
   defaultSort,
   onRowClick,
@@ -261,13 +482,19 @@ export function DataTable<T>({
   subRows?: (row: T) => T[] | undefined;
   /** Choices of rows per page, first one is the default; 0 = all rows. */
   pageSizes?: number[];
-  /** Name under which the chosen page size is remembered in this browser. */
+  /** Name under which the chosen page size and columns are remembered in this browser. */
   storageKey?: string;
   /** Tick boxes in a first column (for mass delete). The header box ticks every row that passes
    *  the filters; rows that `canSelect` refuses (e.g. built-in ones) get no box. */
   selection?: Selection<T>;
 }) {
   const sizes = pageSizes ?? PAGE_SIZES;
+  const picker = useShownColumns(allColumns, storageKey);
+  const columns = picker.shown;
+  const pickable = allColumns.filter((column) => column.pick);
+  const tableRef = useRef<HTMLTableElement>(null);
+  const headerKeys = [...(subRows ? ["expand"] : []), ...(selection ? ["select"] : []), ...columns.map((c) => c.key)];
+  const widths = useColumnWidths(headerKeys, tableRef);
   const [sort, setSort] = useState(defaultSort);
   const [filters, setFilters] = useState<Record<string, string>>({});
   const paging = usePaging(storageKey, sizes); // page size remembered per list in this browser
@@ -277,7 +504,7 @@ export function DataTable<T>({
   // With sub rows, a narrow first column holds the open / close button.
   const expandCell = subRows ? 1 : 0;
 
-  // ---- The table model: TanStack Table (owner, 2026-11-24) does the sorting, filtering, paging,
+  // ---- The table model: TanStack Table does the sorting, filtering, paging,
   // ticking and opening of sub rows; the markup below stays ours.
   const textOf = (column: Column<T>, row: T) =>
     (column.filterText ? column.filterText(row) : String(column.value(row) ?? "")).toLowerCase();
@@ -390,6 +617,15 @@ export function DataTable<T>({
   const anyTickable = matchingRows.some((row) => row.getCanSelect());
   const selectCell = selection ? 1 : 0;
 
+  // A hidden column keeps no filter, so no row is left out by a box the user cannot see.
+  const chooseColumn = (key: string, show: boolean) => {
+    picker.setShown(key, show);
+    if (!show && filters[key]) {
+      setFilters(Object.fromEntries(Object.entries(filters).filter(([k]) => k !== key)));
+      setPage(0);
+    }
+  };
+
   const clickHeader = (column: Column<T>) => {
     if (column.noSort) return;
     setSort(sort.key === column.key ? { key: column.key, desc: !sort.desc } : { key: column.key, desc: false });
@@ -401,19 +637,36 @@ export function DataTable<T>({
       <div className="row small table-count">
         <span className="muted">{active ? `${shownCount} of ${rows.length} shown` : `${rows.length} in total`}</span>
         {active && (
-          <button
-            className="link"
+          <Button
+            variant="link"
+
             onClick={() => {
               setFilters({});
               setPage(0);
             }}
           >
             Clear filters
-          </button>
+          </Button>
+        )}
+        {pickable.length > 0 && (
+          <span className="ml-auto">
+            <ColumnPicker columns={pickable} isShown={picker.isShown} onChange={chooseColumn} />
+          </span>
         )}
       </div>
       <div className="table-wrap list-scroll">
-        <table className={"data-table" + (tableClassName ? " " + tableClassName : "")}>
+        <table
+          ref={tableRef}
+          className={["data-table", tableClassName, widths.pixels && "resized"].filter(Boolean).join(" ")}
+          style={widths.pixels ? { tableLayout: "fixed", width: tableWidth(widths.pixels) } : undefined}
+        >
+          {widths.pixels && (
+            <colgroup>
+              {headerKeys.map((key) => (
+                <col key={key} style={{ width: widths.pixels![key] }} />
+              ))}
+            </colgroup>
+          )}
           <thead>
             <tr>
               {subRows && <th className="expand-col" aria-label="Open" />}
@@ -448,6 +701,7 @@ export function DataTable<T>({
                       <span className="sort-mark">{sort.key === column.key ? (sort.desc ? "▼" : "▲") : "↕"}</span>
                     </button>
                   )}
+                  <ResizeHandle onStart={(e) => widths.startDrag(column.key, e)} onReset={widths.reset} />
                 </th>
               ))}
             </tr>

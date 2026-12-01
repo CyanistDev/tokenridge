@@ -11,6 +11,8 @@ For one stage we take a snapshot before and after the load and report:
   gauges     -> average and maximum of the samples taken during the stage
 """
 
+from urllib.parse import urlsplit
+
 import httpx
 from prometheus_client.parser import text_string_to_metric_families
 
@@ -152,6 +154,7 @@ CATALOG = [
     ),
     ("vllm:request_params_n", "histogram", "n parameter", "How many answers each request asked for.", False),
 ]
+SHARE_SUFFIX = "_perc"  # a share from 0 to 1: averaged over engines, never added up
 DEFAULT_METRICS = [name for name, _, _, _, on in CATALOG if on]
 # Older vLLM versions use another name for the same thing: older name -> current name.
 ALIASES = {"vllm:gpu_cache_usage_perc": "vllm:kv_cache_usage_perc"}
@@ -164,11 +167,26 @@ def catalog() -> list[dict]:
     ]
 
 
+def same_host(url: str, other: str) -> bool:
+    """Both addresses name the same host (the port may differ: /metrics can be served on another one)."""
+    return (urlsplit(url).hostname or "").lower() == (urlsplit(other).hostname or "").lower() != ""
+
+
+def metrics_key(api_key: str, base_url: str, metrics_url: str) -> str:
+    """The API key goes to the metrics page only on the endpoint's own host, never to another server."""
+    return api_key if same_host(base_url, metrics_url) else ""
+
+
+def metrics_headers(job: dict) -> dict:
+    """Headers for the metrics page of a job. An app from before metrics_api_key existed sends only api_key."""
+    key = job.get("metrics_api_key", job.get("api_key") or "")
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
 def default_metrics_url(base_url: str) -> str:
     """http://host:8000/v1 -> http://host:8000/metrics"""
     root = base_url.rstrip("/")
-    if root.endswith("/v1"):
-        root = root[:-3]
+    root = root.removesuffix("/v1")
     return root + "/metrics"
 
 
@@ -176,7 +194,8 @@ def parse(text: str, wanted: set[str] | None = None) -> dict:
     """Prometheus text -> {"counters": {}, "gauges": {}, "histograms": {}}.
 
     Only metrics named in `wanted` are kept (None = every server metric).
-    Values of the same metric with different labels are added together.
+    Values of the same metric with different labels (one line per GPU engine, say) are added
+    together; shares (gauges ending in "_perc", like KV cache use) are averaged instead.
     """
     snapshot = {"counters": {}, "gauges": {}, "histograms": {}}
     for family in text_string_to_metric_families(text):
@@ -193,7 +212,11 @@ def parse(text: str, wanted: set[str] | None = None) -> dict:
             total = sum(s.value for s in family.samples if s.name.endswith("_total"))
             snapshot["counters"][family.name] = total
         elif family.type == "gauge":
-            snapshot["gauges"][family.name] = sum(s.value for s in family.samples)
+            values = [s.value for s in family.samples]
+            if family.name.endswith(SHARE_SUFFIX) and values:
+                snapshot["gauges"][family.name] = sum(values) / len(values)
+            else:
+                snapshot["gauges"][family.name] = sum(values)
         elif family.type == "histogram":
             hist = {"sum": 0.0, "count": 0.0, "buckets": {}}
             for s in family.samples:
@@ -274,11 +297,30 @@ def _bucket_quantile(buckets: dict[float, float], q: float) -> float | None:
     return previous_edge
 
 
+def counted_from_restart(before: dict, after: dict) -> bool:
+    """A counter or histogram count that went down: the server restarted during the stage, and the
+    numbers after it count from 0."""
+    for name, end_value in after["counters"].items():
+        if end_value < before["counters"].get(name, 0.0):
+            return True
+    for name, end in after["histograms"].items():
+        if end["count"] < before["histograms"].get(name, {}).get("count", 0.0):
+            return True
+    return False
+
+
+EMPTY_HISTOGRAM = {"sum": 0.0, "count": 0.0, "buckets": {}}
+
+
 def stage_delta(before: dict | None, after: dict | None, samples: list[dict], duration_s: float) -> dict:
-    """Server-side numbers for one stage."""
+    """Server-side numbers for one stage. When the server restarted during it, its numbers count
+    from the restart (from 0) and the stage is marked "restarted"."""
     if not before or not after:
         return {"available": False}
     result = {"available": True, "counters": {}, "histograms": {}, "gauges": {}}
+    if counted_from_restart(before, after):
+        result["restarted"] = True
+        before = {"counters": {}, "histograms": {}, "gauges": {}}
 
     for name, end_value in after["counters"].items():
         growth = end_value - before["counters"].get(name, 0.0)
@@ -288,7 +330,7 @@ def stage_delta(before: dict | None, after: dict | None, samples: list[dict], du
         }
 
     for name, end in after["histograms"].items():
-        start = before["histograms"].get(name, {"sum": 0.0, "count": 0.0, "buckets": {}})
+        start = before["histograms"].get(name, EMPTY_HISTOGRAM)
         count = end["count"] - start["count"]
         if count <= 0:
             continue
@@ -312,6 +354,23 @@ def stage_delta(before: dict | None, after: dict | None, samples: list[dict], du
         values = [sample["gauges"][name] for sample in samples if name in sample["gauges"]]
         result["gauges"][name] = {"avg": sum(values) / len(values), "max": max(values)}
     return result
+
+
+STATS_OF_KIND = {
+    "counter": ("delta", "per_s"),
+    "histogram": ("count", "mean", "p50", "p95", "p99"),
+    "gauge": ("avg", "max"),
+}
+
+
+def summary_keys(names: list[str]) -> list[str]:
+    """The flat keys ("vllm:metric.stat") that these catalogue metrics give in a stage, as flatten makes
+    them; for CSV columns that exist even when a run has no server readings. Unknown names are left out."""
+    kinds = {name: kind for name, kind, _, _, _ in CATALOG}
+    keys = [f"{name}.{stat}" for name in names if name in kinds for stat in STATS_OF_KIND[kinds[name]]]
+    if "vllm:prefix_cache_hits" in names and "vllm:prefix_cache_queries" in names:
+        keys.append("vllm:prefix_cache_hit_rate.avg")
+    return keys
 
 
 def flatten(vllm: dict) -> dict:

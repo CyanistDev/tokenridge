@@ -1,8 +1,12 @@
 """Database engine, session factory and table definitions."""
 
-from datetime import datetime, timezone
+import logging
+import secrets
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Annotated
 
+from fastapi import Depends
 from sqlalchemy import (
     JSON,
     Boolean,
@@ -19,7 +23,7 @@ from sqlalchemy import (
     event,
     select,
 )
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 from . import secret_box
 from .config import DATABASE_URL
@@ -53,9 +57,22 @@ def get_db():
         db.close()
 
 
+# A route's database session: `db: SessionDep`.
+SessionDep = Annotated[Session, Depends(get_db)]
+
+
+def new_session_key() -> str:
+    return secrets.token_urlsafe(32)
+
+
 def now() -> datetime:
     """Current UTC time, stored without tzinfo so SQLite and PostgreSQL agree."""
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def as_utc(dt: datetime) -> datetime:
+    """A time as the database keeps it: UTC without tzinfo (times without tzinfo are taken as UTC)."""
+    return dt.astimezone(UTC).replace(tzinfo=None) if dt.tzinfo else dt
 
 
 def iso(dt: datetime | None) -> str | None:
@@ -103,6 +120,8 @@ class User(Base):
     display_name: Mapped[str] = mapped_column(String(200), default="")
     email: Mapped[str] = mapped_column(String(200), default="")
     sso_groups: Mapped[list] = mapped_column(JSON, default=list)  # groups the SSO provider sent last time
+    # In the sign-in cookie; a new key signs out every session (password change, Sign out everywhere).
+    session_key: Mapped[str] = mapped_column(String(64), default=new_session_key)
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime | None] = mapped_column(DateTime, default=now, nullable=True)
 
@@ -145,7 +164,30 @@ class Endpoint(Base):
     # the assistant (not offered for test runs).
     ai_default: Mapped[bool] = mapped_column(Boolean, default=False)
     ai_only: Mapped[bool] = mapped_column(Boolean, default=False)
+    # How long the agent keeps trying the endpoint at the start of a run before the run fails.
+    give_up_minutes: Mapped[int] = mapped_column(Integer, default=1)  # unused since 2026-11-29: on the run now
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+
+class Agent(Base):
+    """A tokenridge-agent that runs benchmarks and endpoint checks for the app (Settings -> Agents).
+    Secrets are stored only as SHA-256 hashes: the sign-up token (kept in the agent's environment)
+    and the agent key it gets in exchange each time it starts."""
+
+    __tablename__ = "agents"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(50), unique=True)
+    builtin: Mapped[bool] = mapped_column(Boolean, default=False)  # unused since 2026-11-29 (kept for old databases)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)  # False = turned off: no new jobs
+    key_hash: Mapped[str] = mapped_column(String(64), default="")
+    # The current key came from the shared AGENT_SIGNUP_TOKEN: refused while SECURE_AGENTS is on.
+    shared_key: Mapped[bool] = mapped_column(Boolean, default=False)
+    signup_hash: Mapped[str] = mapped_column(String(64), default="")
+    created_by: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    last_contact_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_address: Mapped[str] = mapped_column(String(64), default="")
+    versions: Mapped[dict] = mapped_column(JSON, default=dict)  # {"guidellm", "aiperf", "agent"} as reported
 
 
 class CaCert(Base):
@@ -155,6 +197,19 @@ class CaCert(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(120), unique=True)
     pem: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+
+class Kubeconfig(Base):
+    """A kubeconfig for kubectl and helm tasks (Settings -> Kubeconfigs). The content is stored
+    encrypted and never sent back to the browser; `summary` holds its contexts and cluster addresses."""
+
+    __tablename__ = "kubeconfigs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(50), unique=True)
+    content: Mapped[str] = mapped_column(EncryptedText, default="")
+    summary: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_by: Mapped[str] = mapped_column(String(64), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
 
@@ -169,6 +224,23 @@ class PromptSet(Base):
     name: Mapped[str] = mapped_column(String(120), unique=True)
     description: Mapped[str] = mapped_column(Text, default="")
     prompts: Mapped[list] = mapped_column(JSON, default=list)  # the prompt texts, in sending order
+    source: Mapped[str] = mapped_column(String(80), default="")
+    locked: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_by: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+
+
+class SystemPrompt(Base):
+    """A named system prompt that suites can choose (Test suites -> System prompts tab). It is sent as
+    the system message before every prompt, without the random tag, so the server can cache it.
+    Built-in ones (source = where the text comes from) are locked like built-in prompt sets."""
+
+    __tablename__ = "system_prompts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(120), unique=True)
+    description: Mapped[str] = mapped_column(Text, default="")
+    text: Mapped[str] = mapped_column(Text, default="")
     source: Mapped[str] = mapped_column(String(80), default="")
     locked: Mapped[bool] = mapped_column(Boolean, default=False)
     created_by: Mapped[str] = mapped_column(String(64), default="")
@@ -205,6 +277,8 @@ class Suite(Base):
 
 class Run(Base):
     __tablename__ = "runs"
+    # A deleted run's number is never given to a new run (links, chats and PDFs name runs by number).
+    __table_args__ = {"sqlite_autoincrement": True}
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(200))
     notes: Mapped[str] = mapped_column(Text, default="")
@@ -229,9 +303,14 @@ class Run(Base):
     variant: Mapped[str] = mapped_column(String(80), default="")
     group_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # "Pause after": when this run of a set ends, the next run of the set waits (status "paused")
-    # until someone presses Continue or the maximum wait (Settings -> Pauses) is over.
+    # until someone presses Continue or the maximum wait (Settings -> Tasks) is over.
     pause_after: Mapped[bool] = mapped_column(Boolean, default=False)
     paused_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # when this run started to wait
+    # How that wait ended (dispatch.end_pause): continued, cancelled (by pause_ended_by), timer_continued,
+    # timer_cancelled, stopped (with its set or agent); "" = still waiting, never waited, or before 2026-11-29.
+    pause_end: Mapped[str] = mapped_column(String(20), default="")
+    pause_ended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    pause_ended_by: Mapped[str] = mapped_column(String(64), default="")
     # Wait of this pause in minutes (the Pause task's own time); None = the longest wait from Settings.
     # On the run with pause_after it is the chosen time; it is copied to the run that waits.
     pause_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -242,6 +321,21 @@ class Run(Base):
     entry_fields: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # "Continue on failure" (task setting): off = when this run fails, the rest of its set is not run.
     continue_on_failure: Mapped[bool] = mapped_column(Boolean, default=False)
+    # "Give up after" (task setting): minutes the run keeps trying its endpoint at its start.
+    # None = the default from Settings -> Tasks when the run starts.
+    give_up_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # The agent that runs it (chosen in New run); the name is copied so old runs stay readable.
+    # NULL on runs made before agents existed (they ran inside the app).
+    agent_id: Mapped[int | None] = mapped_column(ForeignKey("agents.id", ondelete="SET NULL"), nullable=True)
+    agent_name: Mapped[str] = mapped_column(String(50), default="")
+    # kubectl / helm / curl tasks the agent runs right before and right after this run (New run,
+    # "Other tasks"), as typed: {tool, line, kubeconfig_id, values, minutes, ...}; and their results.
+    tasks_before: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    tasks_after: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    task_results: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # Hash of the job token the agent uses for this run's calls; kept here so a restart of the app
+    # does not end a running test. "" when no agent has the run.
+    job_token_hash: Mapped[str] = mapped_column(String(128), default="")
 
     stages: Mapped[list["Stage"]] = relationship(
         cascade="all, delete-orphan", order_by="Stage.id", passive_deletes=True
@@ -271,6 +365,7 @@ class Schedule(Base):
     last_error: Mapped[str] = mapped_column(Text, default="")
     # The endpoint list: [{"endpoint_id", "name", "fields"}]. Empty (older tests) = endpoint_ids, no fields.
     entries: Mapped[list] = mapped_column(JSON, default=list)
+    agent_id: Mapped[int | None] = mapped_column(ForeignKey("agents.id", ondelete="SET NULL"), nullable=True)
 
 
 class Stage(Base):
@@ -379,20 +474,130 @@ def cap_names() -> int:
     return changed
 
 
+MIGRATIONS = Path(__file__).parent / "migrations"
+
+
+def migration_versions(connection) -> tuple[str | None, str]:
+    """(the database's version, the newest version this app has). Since 2026-11-30 a database version is
+    the app version whose update made it (0.1.13); 0001-0007 are the numbered ones from before."""
+    from alembic.runtime.migration import MigrationContext
+    from alembic.script import ScriptDirectory
+
+    head = ScriptDirectory(str(MIGRATIONS)).get_current_head()
+    return MigrationContext.configure(connection).get_current_revision(), head
+
+
+def known_versions() -> list[str]:
+    """Every database version this app knows, oldest first."""
+    from alembic.script import ScriptDirectory
+
+    return [script.revision for script in reversed(list(ScriptDirectory(str(MIGRATIONS)).walk_revisions()))]
+
+
+def too_new_message(version: str, head: str) -> str:
+    from . import backup
+    from .config import APP_VERSION
+
+    made_by = f"TokenRidge {version} or later" if version[:1].isdigit() and "." in version else "a newer TokenRidge"
+    return (
+        f"This data has database version {version}, from {made_by}. This app is {APP_VERSION} and knows database "
+        f"versions up to {head}. Nothing was changed. Start that version or newer, or put back a copy from before "
+        f"that update ({backup.BACKUP_DIR}/{backup.AUTOMATIC_PREFIX}...): {backup.restore_steps('<name>')}"
+    )
+
+
+def database_version(db) -> str | None:
+    """The version stored in the database (alembic_version), for Settings -> Storage."""
+    from sqlalchemy import text
+
+    try:
+        return db.execute(text("SELECT version_num FROM alembic_version")).scalar()
+    except Exception:
+        return None
+
+
 def upgrade_schema() -> None:
     """Bring the database up to date at start-up.
 
-    1. create_all() creates tables that do not exist yet (a new database is then complete).
-    2. Alembic runs the migrations in `app/migrations/versions/` that this database has not had
+    1. A database with tables and a pending update (SQLite): a copy is made first (backup.py). If the
+       copy cannot be made, the update does not start and the app stops.
+    2. create_all() creates tables that do not exist yet (a new database is then complete).
+    3. Alembic runs the migrations in `app/migrations/versions/` that this database has not had
        yet (it remembers them in the table `alembic_version`). A change to an existing table is
        a new migration file there (the command that makes one is in `app/migrations/alembic.ini`).
+    4. A failed update: PostgreSQL rolls it back; SQLite gets its copy back (its table changes are
+       not always inside the transaction). The app then stops, so it never runs on a half-updated
+       database, and the log says what happened.
     """
     from alembic import command
     from alembic.config import Config
+    from sqlalchemy import inspect
 
-    Base.metadata.create_all(engine)
+    from . import backup
+    from .config import APP_VERSION
+
+    with engine.connect() as connection:
+        has_tables = bool(inspect(connection).get_table_names())
+        version, head = migration_versions(connection)
+    if version is not None and version not in known_versions():
+        message = too_new_message(version, head)  # an older app on newer data: change nothing
+        logging.getLogger("tokenridge.db").error(message)
+        raise RuntimeError(message)
+    copy = None
+    if has_tables and version != head and backup.is_sqlite(str(engine.url)):
+        try:
+            copy = backup.copy_before_update(backup.sqlite_file(str(engine.url)), version or "none", head)
+        except Exception as exc:
+            logging.getLogger("tokenridge.db").error("No copy could be made before the database update: %s", exc)
+            raise RuntimeError(
+                f"Database update stopped before it started: no copy could be made in {backup.BACKUP_DIR} ({exc}). "
+                "Nothing was changed. Free some disk space and start the app again."
+            ) from exc
+        logging.getLogger("tokenridge.db").info(
+            "Database update %s -> %s (app %s): copy made first: %s", version, head, APP_VERSION, copy
+        )
+
     config = Config()
     config.set_main_option("script_location", str(Path(__file__).parent / "migrations"))
-    with engine.begin() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+    try:
+        Base.metadata.create_all(engine)
+        with engine.connect() as connection:
+            # SQLite remakes a table by dropping the old one; with foreign keys on, that would also delete
+            # every row pointing to it. The switch only works outside a transaction, so it is set first.
+            set_foreign_keys(connection, False)
+            try:
+                with connection.begin():
+                    config.attributes["connection"] = connection
+                    command.upgrade(config, "head")
+            finally:
+                set_foreign_keys(connection, True)
+    except Exception as exc:
+        message = update_failed(version, head, copy, exc)
+        logging.getLogger("tokenridge.db").error(message)
+        raise RuntimeError(message) from exc
+
+
+def set_foreign_keys(connection, on: bool) -> None:
+    """SQLite only. Ends the statement's own transaction at once, as the switch is ignored inside one."""
+    if connection.dialect.name == "sqlite":
+        connection.exec_driver_sql(f"PRAGMA foreign_keys={'ON' if on else 'OFF'}")
+        connection.commit()
+
+
+def update_failed(version: str | None, head: str, copy: Path | None, error: Exception) -> str:
+    """Undo a failed update as far as it can, and say what state the data is in."""
+    from . import backup
+
+    engine.dispose()  # close every connection before the file is replaced
+    start = f"Database update {version} -> {head} failed ({error})."
+    if copy is not None:
+        try:
+            backup.restore(copy, backup.sqlite_file(str(engine.url)))
+            return f"{start} The data was put back as it was before, from {copy}. Use the previous app version, or fix the cause and start again."
+        except Exception as exc:
+            return f"{start} The copy could not be put back ({exc}). {backup.restore_steps(copy.name)}"
+    with engine.connect() as connection:
+        now_version = migration_versions(connection)[0]
+    if now_version == version:
+        return f"{start} It was rolled back: the data is as it was before. Use the previous app version, or fix the cause and start again."
+    return f"{start} The database is now at version {now_version}: restore your own backup before starting again."

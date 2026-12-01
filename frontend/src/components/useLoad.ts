@@ -1,10 +1,10 @@
 // Loading data for a page (TanStack Query).
 import { useCallback, useEffect, useId, useState } from "react";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery } from "@tanstack/react-query";
 
 /** Load data, with reload() and optional polling. */
 export function useLoad<T>(loader: () => Promise<T>, deps: unknown[], pollMs = 0) {
-  // Built on TanStack Query (owner, 2026-11-24): the data of this component, kept under a key made
+  // Built on TanStack Query: the data of this component, kept under a key made
   // from its own id and `deps`. pollMs > 0 = read again every pollMs; the last data stays shown
   // while new data loads; no automatic retries (an error shows at once, as before); the page also
   // reads again when the browser tab gets the focus back.
@@ -28,4 +28,17 @@ export function useLoad<T>(loader: () => Promise<T>, deps: unknown[], pollMs = 0
     reload,
     setError,
   };
+}
+
+/** A save, delete or other action started by a click (TanStack Query's useMutation): run(work)
+ * resolves true when the work succeeded; error holds the last failure's message, cleared when the next
+ * run starts; busy is true while it runs. */
+export function useAction() {
+  const mutation = useMutation({ mutationFn: (work: () => Promise<unknown>) => work() });
+  const run = (work: () => Promise<unknown>) =>
+    mutation.mutateAsync(work).then(
+      () => true,
+      () => false,
+    );
+  return { run, error: mutation.error ? mutation.error.message : "", busy: mutation.isPending };
 }

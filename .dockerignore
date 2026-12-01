@@ -9,3 +9,10 @@ test-model
 certs
 *.md
 !THIRD_PARTY_NOTICES.md
+# Backups of .env, test reports, private docs and design examples: never part of an image.
+.env.*
+test-reports
+docs
+design-examples
+backend/agent_tests
+**/tsconfig.tsbuildinfo

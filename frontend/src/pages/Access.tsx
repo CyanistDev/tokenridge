@@ -5,7 +5,7 @@
 // SSO sign-in itself is set up on the Settings page.
 import { FormEvent, useState } from "react";
 import { useAiPage } from "../ai";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 import { api } from "../api";
 import { NAME_MAX, TEXT_MAX } from "../constants";
 import { fmtDate } from "../format";
@@ -16,14 +16,17 @@ import {
   DataTable,
   ErrorBox,
   Field,
+  HoverTip,
   Info,
   Modal,
   SearchSelect,
   Tabs,
   useDialog,
   useHashTab,
+  useAction,
   useLoad,
 } from "../components";
+import { Button } from "@/components/ui/button";
 
 // Tabs of the Access page, kept in the address (#groups).
 const TABS = [
@@ -75,20 +78,16 @@ function NewUserForm({ onClose, onSaved }: { onClose: () => void; onSaved: () =>
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [role, setRole] = useState<Role>("reader");
-  const [error, setError] = useState("");
+  const action = useAction();
   async function submit(event: FormEvent) {
     event.preventDefault();
-    try {
-      await api("/users", "POST", { username, password, role });
-      onSaved();
-    } catch (e) {
-      setError((e as Error).message);
-    }
+    const ok = await action.run(() => api("/users", "POST", { username, password, role }));
+    if (ok) onSaved();
   }
   return (
     <Modal title="New local user" onClose={onClose}>
       <form className="stack" onSubmit={submit}>
-        <ErrorBox error={error} />
+        <ErrorBox error={action.error} />
         <div className="form-grid">
           <Field label="Username" hint="Letters, numbers and . _ @ -">
             <input value={username} onChange={(e) => setUsername(e.target.value)} required autoFocus />
@@ -117,10 +116,10 @@ function NewUserForm({ onClose, onSaved }: { onClose: () => void; onSaved: () =>
           </Field>
         </div>
         <div className="modal-foot">
-          <button type="button" onClick={onClose}>
+          <Button variant="outline" type="button" onClick={onClose}>
             Cancel
-          </button>
-          <button className="primary">Create user</button>
+          </Button>
+          <Button>Create user</Button>
         </div>
       </form>
     </Modal>
@@ -139,7 +138,7 @@ function UserGroupsForm({
   onSaved: () => void;
 }) {
   const [chosen, setChosen] = useState(new Set(account.groups.map((g) => g.id)));
-  const [error, setError] = useState("");
+  const action = useAction();
   const toggle = (id: number, on: boolean) => {
     const next = new Set(chosen);
     if (on) next.add(id);
@@ -148,17 +147,13 @@ function UserGroupsForm({
   };
   async function submit(event: FormEvent) {
     event.preventDefault();
-    try {
-      await api(`/users/${account.id}`, "PATCH", { group_ids: [...chosen] });
-      onSaved();
-    } catch (e) {
-      setError((e as Error).message);
-    }
+    const ok = await action.run(() => api(`/users/${account.id}`, "PATCH", { group_ids: [...chosen] }));
+    if (ok) onSaved();
   }
   return (
     <Modal title={`Groups of ${account.username}`} onClose={onClose}>
       <form className="stack" onSubmit={submit}>
-        <ErrorBox error={error} />
+        <ErrorBox error={action.error} />
         {groups.length === 0 && <div className="muted">There are no groups yet. Create one under Groups.</div>}
         {groups.map((g) => (
           <label key={g.id} className="check">
@@ -171,10 +166,10 @@ function UserGroupsForm({
           </label>
         ))}
         <div className="modal-foot">
-          <button type="button" onClick={onClose}>
+          <Button variant="outline" type="button" onClick={onClose}>
             Cancel
-          </button>
-          <button className="primary">Save</button>
+          </Button>
+          <Button>Save</Button>
         </div>
       </form>
     </Modal>
@@ -205,7 +200,7 @@ function GroupForm({
   const [added, setAdded] = useState<number[]>([]);
   const [removed, setRemoved] = useState<number[]>([]);
   const [search, setSearch] = useState("");
-  const [error, setError] = useState("");
+  const action = useAction();
   const byId = new Map(users.map((u) => [u.id, u]));
   // SSO users' groups follow the provider while sync is on, so they cannot be added or removed here.
   const locked = (u: Account) => u.source === "sso" && syncOn;
@@ -238,12 +233,8 @@ function GroupForm({
   async function submit(event: FormEvent) {
     event.preventDefault();
     const body = { name, role, sso_group: ssoGroup, description, member_ids: [...inList] };
-    try {
-      await api(group ? `/groups/${group.id}` : "/groups", group ? "PUT" : "POST", body);
-      onSaved();
-    } catch (e) {
-      setError((e as Error).message);
-    }
+    const ok = await action.run(() => api(group ? `/groups/${group.id}` : "/groups", group ? "PUT" : "POST", body));
+    if (ok) onSaved();
   }
 
   const person = (u: Account, isNew: boolean) => (
@@ -259,14 +250,15 @@ function GroupForm({
           synced
         </span>
       ) : (
-        <button
+        <Button
           type="button"
-          className="link danger-link"
+          variant="link"
+          className="text-destructive"
           onClick={() => remove(u)}
           aria-label={`Remove ${u.username}`}
         >
           Remove
-        </button>
+        </Button>
       )}
     </li>
   );
@@ -274,7 +266,7 @@ function GroupForm({
   return (
     <Modal title={group ? "Edit group" : "New group"} onClose={onClose}>
       <form className="stack" onSubmit={submit}>
-        <ErrorBox error={error} />
+        <ErrorBox error={action.error} />
         <div className="form-grid">
           <Field label="Name" hint={<CharCount value={name} max={NAME_MAX} />}>
             <input value={name} onChange={(e) => setName(e.target.value)} maxLength={NAME_MAX} required autoFocus />
@@ -343,9 +335,9 @@ function GroupForm({
                         synced by SSO
                       </span>
                     ) : (
-                      <button type="button" onClick={() => add(u)}>
+                      <Button variant="outline" type="button" onClick={() => add(u)}>
                         Add
-                      </button>
+                      </Button>
                     )}
                   </li>
                 ))}
@@ -366,10 +358,10 @@ function GroupForm({
           )}
         </div>
         <div className="modal-foot">
-          <button type="button" onClick={onClose}>
+          <Button variant="outline" type="button" onClick={onClose}>
             Cancel
-          </button>
-          <button className="primary">Save</button>
+          </Button>
+          <Button>Save</Button>
         </div>
       </form>
     </Modal>
@@ -534,17 +526,25 @@ export function AccessPage({ me }: { me: User }) {
       render: (u) => (
         <div className="row justify-end">
           {u.source === "sso" && syncOn ? (
-            <button disabled title="This user's groups come from SSO group sync">
-              Groups (synced)
-            </button>
+            <HoverTip text="This user's groups come from SSO group sync" className="inline-flex">
+              <Button variant="outline" disabled>
+                Groups (synced)
+              </Button>
+            </HoverTip>
           ) : (
-            <button onClick={() => setEditingGroups(u)}>Groups</button>
+            <Button variant="outline" onClick={() => setEditingGroups(u)}>
+              Groups
+            </Button>
           )}
-          {u.source === "local" && <button onClick={() => changePassword(u)}>Password</button>}
+          {u.source === "local" && (
+            <Button variant="outline" onClick={() => changePassword(u)}>
+              Password
+            </Button>
+          )}
           {u.username !== me.username && (
-            <button className="danger" onClick={() => removeUser(u)}>
+            <Button variant="danger" onClick={() => removeUser(u)}>
               Delete
-            </button>
+            </Button>
           )}
         </div>
       ),
@@ -600,10 +600,12 @@ export function AccessPage({ me }: { me: User }) {
       noSort: true,
       render: (g) => (
         <div className="row justify-end">
-          <button onClick={() => setEditingGroup(g)}>Edit</button>
-          <button className="danger" onClick={() => removeGroup(g)}>
+          <Button variant="outline" onClick={() => setEditingGroup(g)}>
+            Edit
+          </Button>
+          <Button variant="danger" onClick={() => removeGroup(g)}>
             Delete
-          </button>
+          </Button>
         </div>
       ),
     },
@@ -641,9 +643,7 @@ export function AccessPage({ me }: { me: User }) {
             <div className="muted small">
               Local accounts sign in with a password. SSO users appear here after their first SSO sign-in.
             </div>
-            <button className="primary" onClick={() => setNewUser(true)}>
-              New local user
-            </button>
+            <Button onClick={() => setNewUser(true)}>New local user</Button>
           </div>
           <ErrorBox error={users.error} />
           {message && <div className="alert info mb-10">{message}</div>}
@@ -665,9 +665,7 @@ export function AccessPage({ me }: { me: User }) {
             <div className="muted small">
               Each group gives its members one permission. Link a group to an SSO group to fill it automatically.
             </div>
-            <button className="primary" onClick={() => setEditingGroup("new")}>
-              New group
-            </button>
+            <Button onClick={() => setEditingGroup("new")}>New group</Button>
           </div>
           <ErrorBox error={groups.error} />
           <div className="card flush">

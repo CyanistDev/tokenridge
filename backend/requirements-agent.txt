@@ -1,0 +1,9 @@
+# tokenridge-agent. The benchmark engines (GuideLLM, AIPerf) and CPU PyTorch are pinned in the Dockerfile.
+httpx>=0.28,<1
+certifi
+cryptography>=44         # reads trusted CA certificates (app/tls.py)
+prometheus-client>=0.21,<1   # reads vLLM's /metrics page
+# Pulled in by the engines' dependencies; versions with known security fixes (Trivy, 2026-11-27).
+setuptools>=78.1.1
+wheel>=0.46.2
+jaraco.context>=6.1.0

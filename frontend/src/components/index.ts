@@ -10,3 +10,4 @@ export * from "./CommandText";
 export * from "./PromptFileBlock";
 export * from "./SearchSelect";
 export * from "./Tabs";
+export * from "./AgentSelect";

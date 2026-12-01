@@ -25,6 +25,12 @@ The parts below come from other projects and keep their own licences.
 The Docker image installs GuideLLM, NVIDIA AIPerf, FastAPI, React and other open-source
 packages. Each keeps its own licence; the licence files of the Python packages stay next to them
 in the image (`site-packages/<package>.dist-info/`). Almost all are MIT, BSD, ISC or Apache-2.0.
+**Changed:** GuideLLM 0.8.1 (Apache-2.0, https://github.com/vllm-project/guidellm) in the agent image. Its file
+`guidellm/scheduler/worker_group.py` has two of GuideLLM's own later fixes, so a run always shuts down
+([#1476](https://github.com/vllm-project/guidellm/pull/1476), [#1543](https://github.com/vllm-project/guidellm/pull/1543)),
+and a note at its top; the change is in `backend/patches/guidellm-0.8.1-shutdown.patch`. Its licence is in
+`site-packages/guidellm-0.8.1.dist-info/licenses/`.
+
 These are under other licences and are used **unchanged**:
 
 - **psycopg and psycopg-binary 3** (PostgreSQL driver): GNU LGPL 3.0 only.

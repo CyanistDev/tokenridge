@@ -7,6 +7,7 @@ the server. So they are encrypted with Fernet (AES-128-CBC + HMAC-SHA256, from t
 A copied database file alone is not enough to read them: the key from .env is needed too.
 """
 
+import base64
 import hashlib
 import logging
 
@@ -21,15 +22,23 @@ PREFIX = "enc:v1:"
 _reported: set[str] = set()
 
 
+KEY_MIN_LENGTH = 32
+
+
 def build_fernet(key: str) -> Fernet:
-    """Fernet for this key, or a plain error that says what is wrong (never the key itself)."""
+    """Fernet for this key, or a plain error that says what is wrong (never the key itself).
+    A Fernet key is used as it is (keys made before 2026-11-29); any other text of 32+ characters
+    (`openssl rand -hex 32`) is turned into one with SHA-256."""
     try:
         return Fernet(key.encode())
     except (ValueError, TypeError):
+        pass
+    if len(key) < KEY_MIN_LENGTH:
         raise RuntimeError(
-            "ENCRYPTION_KEY in .env is not a valid key. It must be the 44-character text printed by "
-            "Fernet.generate_key() (see .env.example), without quotes or spaces."
-        ) from None
+            f"ENCRYPTION_KEY in .env is too short: use at least {KEY_MIN_LENGTH} random characters, "
+            "for example from: openssl rand -hex 32"
+        )
+    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(key.encode()).digest()))
 
 
 _fernet = build_fernet(config.ENCRYPTION_KEY)

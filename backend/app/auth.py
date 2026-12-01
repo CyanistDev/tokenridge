@@ -26,14 +26,15 @@ import secrets
 import threading
 import time
 from collections import deque
+from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .config import INITIAL_ADMIN_PASSWORD, INITIAL_ADMIN_USERNAME
 from . import sso
-from .db import SessionLocal, User, get_db
+from .config import INITIAL_ADMIN_PASSWORD, INITIAL_ADMIN_USERNAME
+from .db import SessionDep, SessionLocal, User, new_session_key
 
 log = logging.getLogger("tokenridge.auth")
 # The same rule as for usernames made on the Access page (api.py UserIn).
@@ -48,9 +49,19 @@ def effective_role(user: User) -> str:
 
 
 def session_token(user: User) -> str:
-    """Stored in the cookie. Ties the session to the password (local users), so
-    changing it signs old sessions out."""
-    return user.password_hash[-16:] if user.source == "local" else "sso"
+    """Stored in the cookie: the user's own random key. A new key (password change, Sign out
+    everywhere) signs every old session out. "" never matches: a user without a key has no session."""
+    return user.session_key or ""
+
+
+def set_new_session_key(user: User) -> None:
+    user.session_key = new_session_key()
+
+
+def set_password_of(user: User, password: str) -> None:
+    """A new password signs the user's other sessions out."""
+    user.password_hash = hash_password(password)
+    set_new_session_key(user)
 
 
 def hash_password(password: str) -> str:
@@ -66,6 +77,10 @@ def verify_password(password: str, stored: str) -> bool:
         return hmac.compare_digest(digest.hex(), digest_hex)
     except ValueError:
         return False
+
+
+# Checked instead of a real hash for unknown names, so a sign-in takes as long whether the name exists or not.
+UNKNOWN_USER_HASH = hash_password(secrets.token_urlsafe(16))
 
 
 def create_initial_admin() -> None:
@@ -102,18 +117,23 @@ def _basic_credentials(request: Request) -> tuple[str, str] | None:
 # ---- password guessing: refuse after too many failed sign-ins
 
 FAILURE_WINDOW_S = 15 * 60
+# A name is locked only for the address the failures came from, so nobody can lock someone else out.
 FAILURES_PER_USERNAME = 10
 # Higher, because behind a proxy every user arrives from the proxy's one address.
 FAILURES_PER_ADDRESS = 30
-_failures: dict[tuple[str, str], deque[float]] = {}
+_failures: dict[tuple, deque[float]] = {}
 _failures_lock = threading.Lock()
 
 
-def _recent(key: tuple[str, str], clock: float) -> deque[float]:
+def _recent(key: tuple, clock: float) -> deque[float]:
     times = _failures.setdefault(key, deque())
     while times and clock - times[0] > FAILURE_WINDOW_S:
         times.popleft()
     return times
+
+
+def _limits(username: str, address: str) -> tuple:
+    return ((("user", username, address), FAILURES_PER_USERNAME), (("address", address), FAILURES_PER_ADDRESS))
 
 
 def _wait_minutes(username: str, address: str) -> int:
@@ -121,7 +141,7 @@ def _wait_minutes(username: str, address: str) -> int:
     clock = time.monotonic()
     with _failures_lock:
         waits = []
-        for key, limit in ((("user", username), FAILURES_PER_USERNAME), (("address", address), FAILURES_PER_ADDRESS)):
+        for key, limit in _limits(username, address):
             times = _recent(key, clock)
             if len(times) >= limit:
                 waits.append(times[-limit] + FAILURE_WINDOW_S - clock)
@@ -131,7 +151,7 @@ def _wait_minutes(username: str, address: str) -> int:
 def _remember_failure(username: str, address: str) -> None:
     clock = time.monotonic()
     with _failures_lock:
-        for key in (("user", username), ("address", address)):
+        for key, _ in _limits(username, address):
             _recent(key, clock).append(clock)
 
 
@@ -150,21 +170,26 @@ def check_basic(request: Request, db: Session) -> User | None:
     if minutes:
         raise HTTPException(429, f"Too many failed sign-ins. Try again in {minutes} minutes.")
     user = db.scalar(select(User).where(User.username == creds[0], User.source == "local"))
-    if user and user.password_hash and verify_password(creds[1], user.password_hash):
+    known = bool(user and user.password_hash)
+    if verify_password(creds[1], user.password_hash if known else UNKNOWN_USER_HASH) and known:
         return user
     _remember_failure(username, address)
     return None
 
 
-def current_user(request: Request, db: Session = Depends(get_db)) -> User:
+def current_user(request: Request, db: SessionDep) -> User:
     # 1. Session cookie set by the login page.
     user_id = request.session.get("uid")
     if user_id:
         user = db.get(User, user_id)
-        if user and request.session.get("pw") == session_token(user):
-            # SSO sessions end when an admin switches SSO off.
-            if user.source == "local" or sso.load_settings(db)["enabled"]:
-                return user
+        token = session_token(user) if user else ""
+        # SSO sessions end when an admin switches SSO off.
+        if (
+            token
+            and hmac.compare_digest(str(request.session.get("pw") or ""), token)
+            and (user.source == "local" or sso.load_settings(db)["enabled"])
+        ):
+            return user
     # 2. Basic auth header (scripts, curl).
     user = check_basic(request, db)
     if user:
@@ -174,12 +199,21 @@ def current_user(request: Request, db: Session = Depends(get_db)) -> User:
     raise HTTPException(401, "Not signed in")
 
 
+CurrentUser = Annotated[User, Depends(current_user)]
+
+
 def require(role: str):
     """Dependency: the caller must have at least this role."""
 
-    def dependency(user: User = Depends(current_user)) -> User:
+    def dependency(user: CurrentUser) -> User:
         if ROLE_RANK[effective_role(user)] < ROLE_RANK[role]:
             raise HTTPException(403, f"This needs the '{role}' role")
         return user
 
     return dependency
+
+
+# A route's signed-in user, with at least the named role: `user: TesterUser`.
+ReaderUser = Annotated[User, Depends(require("reader"))]
+TesterUser = Annotated[User, Depends(require("tester"))]
+AdminUser = Annotated[User, Depends(require("admin"))]

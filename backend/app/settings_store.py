@@ -29,11 +29,35 @@ DEFAULTS: dict[str, dict] = {
         "unique_prompts": True,  # avoid prefix-cache hits (unique tag per request)
         "tags_per_level": True,  # ... with different tags at each level and repetition
         "random_order": True,  # prompts in a new random order at each level and repetition
+        # Starting values when a new suite's load type is "KV cache filling". Server metrics on:
+        # the cache hit rate is read from them. At least 2 repetitions (1 cold, 1+ warm).
+        "kv_cache": {
+            "max_tokens": 16,
+            "repetitions": 3,
+            "cache_counts": [10, 20, 50, 100, 1000],
+            "cache_concurrency": 1,
+            "vllm": {"enabled": True, "interval_s": 1.0, "metrics": list(vllm_metrics.DEFAULT_METRICS)},
+        },
     },
     "storage": {"keep_details_days": 0},  # 0 = keep forever
     "planned_tests": {"missed": "wait", "wait_minutes": 5},
-    # "Pause after" in a run set: how long the set waits for Continue, then continue or cancel the rest.
-    "pauses": {"max_wait_minutes": 60, "when_over": "continue"},
+    # Settings -> Tasks. max_wait_minutes: the longest custom task (a pause's wait, a kubectl / helm /
+    # curl task); max_run_minutes: the longest endpoint task (one run). 0 = no limit.
+    # when_over: what a pause does when its wait is over (continue or cancel the rest of the set).
+    # testers_use_tools: testers may use kubectl / helm / curl tasks too (default off: admins only).
+    # bash_enabled: bash tasks may be used at all (default off: nobody); testers_use_bash: testers may use
+    # them too (default off: admins only).
+    # give_up_minutes: for tasks without their own time: how long a run keeps trying its endpoint, and
+    # the time limit of a kubectl / helm / curl task.
+    "pauses": {
+        "max_wait_minutes": 60,
+        "max_run_minutes": 0,
+        "give_up_minutes": 2,
+        "when_over": "continue",
+        "testers_use_tools": False,
+        "bash_enabled": False,
+        "testers_use_bash": False,
+    },
 }
 
 

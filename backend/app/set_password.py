@@ -12,7 +12,7 @@ import sys
 from sqlalchemy import select
 
 from .api import PASSWORD_MIN
-from .auth import hash_password
+from .auth import set_password_of
 from .db import SessionLocal, User
 
 
@@ -38,7 +38,7 @@ def main() -> int:
             return 1
 
         # 3. Save it.
-        user.password_hash = hash_password(password)
+        set_password_of(user, password)  # also signs the account's sessions out
         db.commit()
     print(f"Password of '{username}' set.")
     return 0

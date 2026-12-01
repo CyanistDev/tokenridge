@@ -1,9 +1,9 @@
 import { FormEvent, useEffect, useState } from "react";
-import { useLocation, useSearchParams } from "react-router-dom";
+import { useLocation, useSearchParams } from "react-router";
 import { api, can, downloadFile } from "../api";
-import { NAME_MAX, TEXT_MAX, ENGINE_LABELS } from "../constants";
-import { approxTokens, isCacheTest, levelsOf, loadTypeLabel, fmt, fmtDate } from "../format";
-import { EXPLAIN } from "../texts";
+import { NAME_MAX, TEXT_MAX, ENGINE_LABELS, PROMPT_MAX } from "../constants";
+import { approxTokens, isCacheTest, levelsOf, loadTypeLabel, fmt, fmtDate, promptCount } from "../format";
+import { EXPLAIN, REQUEST_FIELDS_WARNING } from "../texts";
 import {
   Endpoint,
   EngineInfo,
@@ -13,6 +13,7 @@ import {
   ServerMetricsOptions,
   Suite,
   SuiteConfig,
+  SystemPrompt,
   User,
 } from "../types";
 import {
@@ -23,20 +24,25 @@ import {
   DataTable,
   ErrorBox,
   Field,
+  HoverTip,
   Info,
   MassDelete,
   Modal,
   NumberInput,
   PromptFileBlock,
+  AgentSelect,
   SearchSelect,
   Tabs,
   useDialog,
   useHashTab,
+  useAction,
   useLoad,
 } from "../components";
 import { PromptSetsTab } from "./PromptSets";
+import { SYSTEM_PROMPT_INFO, SystemPromptsTab } from "./SystemPrompts";
 import { AskAiButton } from "../components/AiPanel";
 import { useAiForm, useAiPage } from "../ai";
+import { Button } from "@/components/ui/button";
 
 // ─── Defaults ───────────────────────────────────────────────────────────────
 
@@ -45,6 +51,8 @@ const DEFAULTS: SuiteConfig = {
   guidellm: { warmup_fraction: 0, cooldown_fraction: 0, http2: true },
   aiperf: { request_rate: 0, arrival_pattern: "constant", workers_max: 0, use_server_token_count: true, tokenizer: "" },
   api_mode: "chat",
+  system_prompt_source: "none",
+  system_prompt_id: null,
   system_prompt: "",
   prompts: ["Explain what a load balancer does in three sentences."],
   prompt_source: "saved",
@@ -73,6 +81,17 @@ const DEFAULTS: SuiteConfig = {
 /** Values a suite switches to the first time its Load type becomes "KV cache filling"
  * : short answers (output tokens fill the cache too), no warm-up, list order. */
 const CACHE_TEST_START: Partial<SuiteConfig> = { max_tokens: 16, warmup_requests: 0, random_order: false };
+
+/** Settings -> Suite defaults: the concurrency values, and the KV cache filling section. */
+type SuiteStartDefaults = Partial<SuiteConfig> & { kv_cache?: Partial<SuiteConfig> };
+
+/** The defaults without the KV cache section (that section is used when the load type changes). */
+function concurrencyDefaults(defaults?: SuiteStartDefaults): Partial<SuiteConfig> | undefined {
+  if (!defaults) return undefined;
+  const copy = { ...defaults };
+  delete copy.kv_cache;
+  return copy;
+}
 
 // ─── Switches and help texts shared with Suite defaults ─────────────────────
 
@@ -216,7 +235,7 @@ export function RandomOrderSwitch({
   );
 }
 const CACHE_ORDER_INFO =
-  "Off (default): list order, a sharp cliff once the cache is full. On: a new random order every repetition, a gradual drop closer to real traffic.";
+  "Off (default): list order, a sharp cliff once the cache is full.\nOn: a new random order every repetition, a gradual drop closer to real traffic.";
 /** Help of "Randomized prompt order" for KV cache filling (off by default). */
 function CacheOrderHelp() {
   return (
@@ -240,7 +259,7 @@ function CacheOrderHelp() {
   );
 }
 const RANDOM_ORDER_INFO =
-  "On: every level of every repetition sends the prompts in a new random order. Off: always in list order.";
+  "On: every level of every repetition sends the prompts in a new random order.\nOff: always in list order.";
 function RandomOrderHelp() {
   return (
     <>
@@ -322,7 +341,7 @@ function levelWarnings(total: number, level: number, prompts: number): string {
 
 /** Plain text of the "Load type" help (screen readers); the panel shows LoadTypeHelp. */
 const LOAD_TYPE_INFO =
-  "Concurrency: how the server copes with many requests at once. KV cache filling: at how many unique prompts the server's prefix cache stops holding them.";
+  "Concurrency: how the server copes with many requests at once.\nKV cache filling: at how many unique prompts the server's prefix cache stops holding them.";
 
 /** The "Load type" help: one bullet per type, the type name in bold. */
 function LoadTypeHelp() {
@@ -419,7 +438,7 @@ function CacheFillingOptions({
             Each count sends
             <Info
               text={
-                "Every prompt of the count once, per repetition.\nRequests: count × repetitions.\nTokens: an estimate (4 characters per token) of the prompt text the count puts in the cache; the run page shows the share of the server's KV cache when the server reports its size."
+                "Each repetition sends every prompt of the count once, so requests = count × repetitions.\nTokens: roughly how much prompt text the count puts in the cache."
               }
             />
           </legend>
@@ -544,6 +563,7 @@ export function ServerMetricsPicker({
   const catalog = useLoad(() => api<ServerMetricInfo[]>("/server-metrics"), []);
   const endpoints = useLoad(() => api<Endpoint[]>("/endpoints"), []);
   const [endpointId, setEndpointId] = useState("");
+  const [metricsAgent, setMetricsAgent] = useState<number | null>(null); // the agent reads the /metrics page
   const [found, setFound] = useState<{ name: string; kind: string }[]>([]);
   const [findError, setFindError] = useState("");
   const [findNote, setFindNote] = useState("");
@@ -557,11 +577,15 @@ export function ServerMetricsPicker({
   }, [catalog.data]);
 
   const chosen = new Set(value.metrics);
+  // With no metric picked nothing would be recorded (it showed as "not available for this endpoint"):
+  // the switch goes off by itself.
+  const setMetrics = (metrics: string[]) =>
+    onChange({ ...value, metrics, enabled: metrics.length > 0 ? value.enabled : false });
   const toggle = (name: string, on: boolean) => {
     const next = new Set(chosen);
     if (on) next.add(name);
     else next.delete(name);
-    onChange({ ...value, metrics: [...next].sort() });
+    setMetrics([...next].sort());
   };
   // Metrics outside the catalogue: found on an endpoint, or already chosen earlier.
   const knownNames = new Set(known.map((m) => m.name));
@@ -575,7 +599,8 @@ export function ServerMetricsPicker({
     setFindError("");
     setFindNote("");
     try {
-      const list = await api<{ name: string; kind: string }[]>(`/endpoints/${endpointId}/server-metrics`);
+      const from = metricsAgent === null ? "" : `?agent_id=${metricsAgent}`;
+      const list = await api<{ name: string; kind: string }[]>(`/endpoints/${endpointId}/server-metrics${from}`);
       setFound(list);
       const extra = list.filter((m) => !knownNames.has(m.name)).length;
       if (list.length === 0) setFindError("That endpoint's /metrics page has no server metrics.");
@@ -607,7 +632,7 @@ export function ServerMetricsPicker({
         vLLM server metrics
         <Info
           text={
-            "vLLM reports numbers about itself on its /metrics page:\nHow many requests it is working on, how full its memory is, and where it spends time.\nThe app reads them before, during and after each stage.\nThey are shown apart from the request results the engine measures."
+            "Numbers the server reports about itself (requests in progress, memory use, where time goes), read before, during and after each stage."
           }
         />
       </legend>
@@ -622,7 +647,14 @@ export function ServerMetricsPicker({
           <input
             type="checkbox"
             checked={value.enabled}
-            onChange={(e) => onChange({ ...value, enabled: e.target.checked })}
+            onChange={(e) =>
+              onChange({
+                ...value,
+                enabled: e.target.checked,
+                // Switched on with nothing picked: start from the recommended metrics again.
+                metrics: e.target.checked && value.metrics.length === 0 ? defaults : value.metrics,
+              })
+            }
           />{" "}
           Record server metrics during the run
         </label>
@@ -653,12 +685,12 @@ export function ServerMetricsPicker({
               · {known.filter((m) => m.default && chosen.has(m.name)).length} of {defaults.length} on
             </b>
             <span className="row">
-              <button type="button" className="link" onClick={() => onChange({ ...value, metrics: defaults })}>
+              <Button variant="link" type="button" onClick={() => setMetrics(defaults)}>
                 Reset to defaults
-              </button>
-              <button type="button" className="link" onClick={() => onChange({ ...value, metrics: [] })}>
+              </Button>
+              <Button variant="link" type="button" onClick={() => setMetrics([])}>
                 None
-              </button>
+              </Button>
             </span>
           </div>
           <div className="metric-grid">{known.filter((m) => m.default).map(box)}</div>
@@ -678,16 +710,26 @@ export function ServerMetricsPicker({
                 onChange={(id: number) => setEndpointId(String(id))}
                 options={(endpoints.data ?? []).map((e) => ({ value: e.id, label: e.name }))}
               />
-              <button type="button" disabled={!endpointId} onClick={findOnEndpoint}>
+              <span className="muted">from</span>
+              <AgentSelect
+                value={metricsAgent}
+                onChange={setMetricsAgent}
+                ariaLabel="Agent that reads the metrics"
+                compact
+                required={false}
+              />
+              <Button
+                variant="outline"
+                type="button"
+                disabled={!endpointId || metricsAgent === null}
+                onClick={findOnEndpoint}
+              >
                 Find metrics
-              </button>
+              </Button>
             </div>
             <ErrorBox error={findError} />
             {findNote && <div className="muted small mt-6">{findNote}</div>}
           </details>
-          {value.metrics.length === 0 && (
-            <div className="muted small">No metric is chosen, so nothing will be recorded.</div>
-          )}
         </div>
       )}
     </fieldset>
@@ -701,8 +743,8 @@ export function describePerLevel(c: SuiteConfig): string {
   if (isCacheTest(c)) return `each count of unique prompts once, at concurrency ${c.cache_concurrency ?? 1}`;
   if (c.load_mode === "duration") return `${c.duration_seconds}s`;
   if (c.load_mode === "prompts")
-    return `each prompt once (${c.prompts.length} request${c.prompts.length === 1 ? "" : "s"})`;
-  if (c.load_mode === "per_stream") return `each prompt × concurrency (${c.prompts.length} × level)`;
+    return `each prompt once (${promptCount(c)} request${promptCount(c) === 1 ? "" : "s"})`;
+  if (c.load_mode === "per_stream") return `each prompt × concurrency (${promptCount(c)} × level)`;
   if (c.requests_factor != null)
     return `${c.requests_factor} × concurrency requests (at least ${c.requests_min ?? "the prompt count"})`;
   return `${c.requests_per_level} requests`;
@@ -736,7 +778,6 @@ function CommandWindow({ config, onClose }: { config: () => SuiteConfig | string
       concurrency,
       repetition,
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [endpointId, concurrency, repetition]);
   const data = preview.data;
   // Everything in one text, for the single "Copy all" click. prompts.jsonl is not in it (it can
@@ -744,6 +785,7 @@ function CommandWindow({ config, onClose }: { config: () => SuiteConfig | string
   const all = data
     ? [
         "# " + data.note,
+        data.system_prompt && "# System prompt: " + data.system_prompt,
         data.install,
         ...Object.entries(data.files).map(([name, content]) =>
           name === "prompts.jsonl"
@@ -762,7 +804,7 @@ function CommandWindow({ config, onClose }: { config: () => SuiteConfig | string
       title="Command for these settings"
       onClose={onClose}
       wide
-      actions={data && <CopyButton text={all} label="Copy all" className="primary" />}
+      actions={data && <CopyButton text={all} label="Copy all" variant="default" />}
     >
       <div className="stack gap-10">
         <div className="muted small">
@@ -808,6 +850,11 @@ function CommandWindow({ config, onClose }: { config: () => SuiteConfig | string
         {data && (
           <>
             <div className="muted small">{data.note}</div>
+            {data.system_prompt && (
+              <div className="small">
+                <b>System prompt:</b> {data.system_prompt}
+              </div>
+            )}
             {[["Install", data.install], ["Command", data.command], ...Object.entries(data.files)].map(
               ([title, text]) =>
                 text &&
@@ -838,7 +885,7 @@ function CommandWindow({ config, onClose }: { config: () => SuiteConfig | string
                   <div key={title}>
                     <div className="row small justify-between">
                       <b>{title}</b>
-                      <CopyButton text={text} className="link" />
+                      <CopyButton text={text} variant="link" />
                     </div>
                     <CommandText text={text} />
                   </div>
@@ -878,7 +925,8 @@ function ConfigNumber({
  * prefix-cache hits and shuffles the prompt order unless those defaults say otherwise. Older suites
  * may miss newer fields: those come from the built-in defaults.
  */
-function startingConfig(suite: Suite | null, defaults?: Partial<SuiteConfig>): SuiteConfig {
+function startingConfig(suite: Suite | null, startDefaults?: SuiteStartDefaults): SuiteConfig {
+  const defaults = concurrencyDefaults(startDefaults);
   const base: SuiteConfig = {
     ...DEFAULTS,
     ...(suite ? {} : { unique_prompts: true, tags_per_level: true, random_order: true, ...defaults }),
@@ -927,7 +975,7 @@ function SuiteForm({
   onSaved,
 }: {
   suite: Suite | null;
-  defaults?: Partial<SuiteConfig>;
+  defaults?: SuiteStartDefaults;
   draft?: SuiteDraft;
   onClose: () => void;
   onSaved: () => void;
@@ -937,6 +985,7 @@ function SuiteForm({
     : startingConfig(suite, defaults);
   const engines = useLoad(() => api<EngineInfo[]>("/engines"), []);
   const promptSets = useLoad(() => api<PromptSet[]>("/prompt-sets"), []);
+  const systemPrompts = useLoad(() => api<SystemPrompt[]>("/system-prompts"), []);
   const locked = !!suite?.locked;
   const [name, setName] = useState(draft?.name ?? suite?.name ?? "");
   const [description, setDescription] = useState(draft?.description ?? suite?.description ?? "");
@@ -950,7 +999,7 @@ function SuiteForm({
   // Load type: the other type's values of the shared fields (output tokens, warm-up, order,
   // repetitions), so switching back gives them again. null = not switched yet in this window.
   const [otherType, setOtherType] = useState<Partial<SuiteConfig> | null>(null);
-  const [error, setError] = useState("");
+  const action = useAction();
 
   const update = (changes: Partial<SuiteConfig>) => setConfig({ ...config, ...changes });
   const set = (key: keyof SuiteConfig, value: unknown) => update({ [key]: value });
@@ -970,9 +1019,16 @@ function SuiteForm({
       random_order: config.random_order,
       repetitions: config.repetitions,
     };
-    // First switch to KV cache filling: its own starting values (at least 2 repetitions).
+    // First switch to KV cache filling: its own starting values (at least 2 repetitions); a new
+    // suite takes them from Settings -> Suite defaults, KV cache filling section.
+    const cacheDefaults = suite ? undefined : defaults?.kv_cache;
     const theirs =
-      otherType ?? (next === "kv_cache" ? { ...CACHE_TEST_START, repetitions: Math.max(2, config.repetitions) } : {});
+      otherType ??
+      (next === "kv_cache"
+        ? { ...CACHE_TEST_START, repetitions: Math.max(2, config.repetitions), ...cacheDefaults }
+        : {});
+    if (!otherType && next === "kv_cache" && cacheDefaults?.cache_counts)
+      setCounts(cacheDefaults.cache_counts.join(", "));
     setOtherType(mine);
     update({ ...theirs, load_type: next });
   }
@@ -1019,15 +1075,16 @@ function SuiteForm({
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    const built = buildConfig();
-    if (typeof built === "string") return setError(built);
-    const body = { name, description, config: built };
-    try {
-      await api(suite ? `/suites/${suite.id}` : "/suites", suite ? "PUT" : "POST", body);
-      onSaved();
-    } catch (e) {
-      setError((e as Error).message);
-    }
+    const ok = await action.run(async () => {
+      const built = buildConfig();
+      if (typeof built === "string") throw new Error(built);
+      await api(suite ? `/suites/${suite.id}` : "/suites", suite ? "PUT" : "POST", {
+        name,
+        description,
+        config: built,
+      });
+    });
+    if (ok) onSaved();
   }
 
   return (
@@ -1037,19 +1094,20 @@ function SuiteForm({
       actions={
         <>
           <AskAiButton />
-          <button
+          <Button
+            variant="outline"
             type="button"
             onClick={() => setShowCommand(true)}
             title="The exact engine command and files these settings give, to run the test without the app"
           >
             Show command
-          </button>
+          </Button>
         </>
       }
     >
       {showCommand && <CommandWindow config={buildConfig} onClose={() => setShowCommand(false)} />}
       <form onSubmit={submit} className="stack">
-        <ErrorBox error={error} />
+        <ErrorBox error={action.error} />
         {locked && (
           <div className="alert info">
             A built-in suite. It can be used in runs as it is but not changed; use <b>Clone</b> on the list to get a
@@ -1069,7 +1127,7 @@ function SuiteForm({
               label="Benchmark engine"
               full
               info={
-                "The tool that sends the requests and measures them:\nGuideLLM: from the vLLM project.\nNVIDIA AIPerf: from NVIDIA.\nBoth are widely used; results are shown the same way whichever you pick."
+                "The tool that sends the requests and measures them:\nGuideLLM: from the vLLM project.\nNVIDIA AIPerf: from NVIDIA.\nResults are shown the same way whichever you pick."
               }
             >
               <SearchSelect
@@ -1086,7 +1144,13 @@ function SuiteForm({
           </div>
 
           <h3 className="section">1. Prompts to send</h3>
-          <PromptsPart {...part} prompts={prompts} setPrompts={setPrompts} promptSets={promptSets.data ?? undefined} />
+          <PromptsPart
+            {...part}
+            prompts={prompts}
+            setPrompts={setPrompts}
+            promptSets={promptSets.data ?? undefined}
+            systemPrompts={systemPrompts.data ?? undefined}
+          />
 
           <h3 className="section">2. How much load</h3>
           <div className="form-grid">
@@ -1138,10 +1202,10 @@ function SuiteForm({
           <SuiteSummary config={config} levelList={levelList} countList={countList} />
         </fieldset>
         <div className="modal-foot mt-0">
-          <button type="button" onClick={onClose}>
+          <Button variant="outline" type="button" onClick={onClose}>
             {locked ? "Close" : "Cancel"}
-          </button>
-          {!locked && <button className="primary">Save</button>}
+          </Button>
+          {!locked && <Button>Save</Button>}
         </div>
       </form>
     </Modal>
@@ -1150,14 +1214,21 @@ function SuiteForm({
 
 // ─── Suite form, part 1: prompts ─────────────────────────────────────────────
 
-/** "1. Prompts to send": prompt sets or custom prompts, max output tokens, temperature. */
+/** "1. Prompts to send": system prompt, prompt sets or custom prompts, max output tokens, temperature. */
 function PromptsPart({
   config,
   set,
+  update,
   prompts,
   setPrompts,
   promptSets,
-}: ConfigPart & { prompts: string; setPrompts: (text: string) => void; promptSets?: PromptSet[] }) {
+  systemPrompts,
+}: ConfigPart & {
+  prompts: string;
+  setPrompts: (text: string) => void;
+  promptSets?: PromptSet[];
+  systemPrompts?: SystemPrompt[];
+}) {
   const setOption = (promptSet: PromptSet) => {
     const tokens = fmt(approxTokens(promptSet.characters), 0);
     const description = promptSet.description ? " · " + promptSet.description.slice(0, 200) : "";
@@ -1169,6 +1240,7 @@ function PromptsPart({
   };
   return (
     <div className="form-grid">
+      <SystemPromptChoice config={config} set={set} update={update} systemPrompts={systemPrompts} />
       <div className="field full">
         <span className="field-label">
           Prompts
@@ -1245,6 +1317,91 @@ function PromptsPart({
       >
         <ConfigNumber config={config} set={set} field="temperature" step={0.1} />
       </Field>
+    </div>
+  );
+}
+
+const SYSTEM_PROMPT_HINTS = {
+  none: "",
+  saved: "Editing it later on the System prompts tab changes it in every suite that uses it.",
+  custom: "Typed here, for this suite only.",
+};
+
+const SYSTEM_PROMPT_CHOICES = [
+  { value: "none", label: "None" },
+  { value: "saved", label: "Saved" },
+  { value: "custom", label: "Custom" },
+] as const;
+
+/** System prompt of "1. Prompts to send": none, one from the System prompts tab, or typed here.
+ *  Completions requests have no system message, so the choice is greyed out for them. */
+function SystemPromptChoice({ config, set, update, systemPrompts }: ConfigPart & { systemPrompts?: SystemPrompt[] }) {
+  const source = config.system_prompt_source ?? "none";
+  const chat = config.api_mode === "chat";
+  const option = (systemPrompt: SystemPrompt) => ({
+    value: systemPrompt.id,
+    label: `${systemPrompt.locked ? "🔒 " : ""}#${systemPrompt.id} ${systemPrompt.name}`,
+    detail: `approx ${fmt(approxTokens(systemPrompt.characters), 0)} tokens · ${systemPrompt.preview.slice(0, 200)}`,
+  });
+  const choices = (
+    <div className="row gap-18 mb-6">
+      {SYSTEM_PROMPT_CHOICES.map((choice) => (
+        <label key={choice.value} className="check">
+          <input
+            type="radio"
+            name="system_prompt_source"
+            checked={source === choice.value}
+            disabled={!chat}
+            onChange={() => update({ system_prompt_source: choice.value })}
+          />{" "}
+          {choice.label}
+        </label>
+      ))}
+    </div>
+  );
+  return (
+    <div className="field full">
+      <span className="field-label">
+        System prompt <span className="muted ml-1">(optional)</span>
+        <Info text={SYSTEM_PROMPT_INFO} />
+      </span>
+      {chat ? (
+        choices
+      ) : (
+        <HoverTip
+          text="This suite sends completions requests, which have no system message. Choose Chat requests to use a system prompt."
+          className="inline-flex"
+        >
+          {choices}
+        </HoverTip>
+      )}
+      {chat && source === "saved" && (
+        <>
+          {systemPrompts?.length === 0 ? (
+            <div className="muted small">No system prompts yet. Add them on the System prompts tab of this page.</div>
+          ) : (
+            <SearchSelect
+              ariaLabel="System prompt"
+              placeholder="Search or pick a system prompt…"
+              noOptions="No system prompt matches"
+              value={config.system_prompt_id ?? null}
+              onChange={(id) => set("system_prompt_id", id)}
+              options={(systemPrompts ?? []).map(option)}
+            />
+          )}
+        </>
+      )}
+      {chat && source === "custom" && (
+        <textarea
+          value={config.system_prompt}
+          onChange={(e) => set("system_prompt", e.target.value)}
+          rows={3}
+          required
+          maxLength={PROMPT_MAX}
+          aria-label="Custom system prompt"
+        />
+      )}
+      {chat && source !== "none" && <span className="hint">{SYSTEM_PROMPT_HINTS[source]}</span>}
     </div>
   );
 }
@@ -1427,7 +1584,7 @@ function DurationEnd({ config, set }: Omit<ConfigPart, "update">) {
       label="When the time is up"
       className={guidellm ? "is-off" : undefined}
       info={
-        "Requests still running when the level's time is up:\nLet running requests finish: each one finishes or times out (the engine waits up to the request timeout), so the level ends a little later.\nCancel running requests: the level ends on time; the cut requests are left out of the results and are not counted as errors.\nGuideLLM: always cancels them."
+        "Requests still running when the level's time is up:\nLet them finish: the level ends a little later.\nCancel them: the level ends on time; cut requests are left out, not counted as errors.\nGuideLLM always cancels."
       }
       hint={guidellm ? "GuideLLM always cancels running requests when the time is up." : undefined}
     >
@@ -1693,16 +1850,12 @@ function AdvancedSettings({
         >
           <ConfigNumber config={config} set={set} field="cooldown_s" step={0.5} />
         </Field>
-        {config.api_mode === "chat" && (
-          <Field label="System prompt" hint="Optional" full>
-            <input value={config.system_prompt} onChange={(e) => set("system_prompt", e.target.value)} />
-          </Field>
-        )}
         <Field
           label="Extra request fields (JSON)"
           full
           info={
-            'Added to every request as-is, for options this form does not have. Example for Qwen3: {"chat_template_kwargs": {"enable_thinking": false}} turns off the thinking phase.'
+            'Added to every request as-is, for options this form does not have. Example for Qwen3: {"chat_template_kwargs": {"enable_thinking": false}} turns off the thinking phase.\n' +
+            REQUEST_FIELDS_WARNING
           }
         >
           <textarea className="mono" value={extra} onChange={(e) => setExtra(e.target.value)} rows={3} />
@@ -1758,17 +1911,26 @@ function SuiteSummary({
 // ─── The Test suites page ───────────────────────────────────────────────────
 
 export function SuitesPage({ user }: { user: User }) {
-  const { data, error, reload, setError } = useLoad(() => api<Suite[]>("/suites"), []);
+  // The list without prompt texts (much smaller); a suite is loaded in full when its window opens.
+  const { data, error, reload, setError } = useLoad(() => api<Suite[]>("/suites?brief=true"), []);
   const dialog = useDialog();
   const [editing, setEditing] = useState<Suite | null | "new">(null);
   // Starting values for a new suite, from Settings -> Suite defaults.
-  const [newDefaults, setNewDefaults] = useState<Partial<SuiteConfig> | undefined>(undefined);
+  const [newDefaults, setNewDefaults] = useState<SuiteStartDefaults | undefined>(undefined);
+  /** The suite window with the whole suite (the list has no prompt texts). */
+  async function openSuite(suite: Suite) {
+    try {
+      setEditing(await api<Suite>(`/suites/${suite.id}`));
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }
   async function openNew() {
-    setNewDefaults(await api<Partial<SuiteConfig>>("/settings/suite-defaults").catch(() => undefined));
+    setNewDefaults(await api<SuiteStartDefaults>("/settings/suite-defaults").catch(() => undefined));
     setEditing("new");
   }
-  // The tab is kept in the address (#prompts) so it survives a reload.
-  const [tab, chooseTab] = useHashTab(["suites", "prompts"] as const, "suites");
+  // The tab is kept in the address (#prompts, #system-prompts) so it survives a reload.
+  const [tab, chooseTab] = useHashTab(["suites", "prompts", "system-prompts"] as const, "suites");
   const canEdit = can(user, "tester");
   const [ticked, setTicked] = useState<Set<string | number>>(new Set()); // rows ticked for Delete selected
   // A link /suites?suite=<id> (from Prompt sets -> Used by) shows the suites and opens that one.
@@ -1779,7 +1941,7 @@ export function SuitesPage({ user }: { user: User }) {
     if (!wanted || !data) return;
     setParams({}, { replace: true });
     chooseTab("suites");
-    if (suite && canEdit) setEditing(suite);
+    if (suite && canEdit) openSuite(suite);
   }, [params, data]);
 
   // "Open in form" on an AI assistant card: the suite window opens filled in with its proposal.
@@ -1856,11 +2018,11 @@ export function SuitesPage({ user }: { user: User }) {
       key: "prompts",
       label: "Prompts",
       num: true,
-      value: (s) => s.config.prompts.length,
-      filterText: (s) => `${s.config.prompts.length} ${s.config.prompt_source === "saved" ? "prompt sets" : "custom"}`,
+      value: (s) => promptCount(s.config),
+      filterText: (s) => `${promptCount(s.config)} ${s.config.prompt_source === "saved" ? "prompt sets" : "custom"}`,
       render: (s) => (
         <>
-          {s.config.prompts.length}
+          {promptCount(s.config)}
           <div className="muted small">{s.config.prompt_source === "saved" ? "prompt sets" : "custom"}</div>
         </>
       ),
@@ -1892,19 +2054,25 @@ export function SuitesPage({ user }: { user: User }) {
       render: (s) => (
         <div className="row justify-end">
           {s.locked ? (
-            <button onClick={() => setEditing(s)}>View</button>
+            <Button variant="outline" onClick={() => openSuite(s)}>
+              View
+            </Button>
           ) : (
-            canEdit && <button onClick={() => setEditing(s)}>Edit</button>
+            canEdit && (
+              <Button variant="outline" onClick={() => openSuite(s)}>
+                Edit
+              </Button>
+            )
           )}
           {canEdit && (
-            <button onClick={() => clone(s)} title="Make a copy you can edit">
+            <Button variant="outline" onClick={() => clone(s)} title="Make a copy you can edit">
               Clone
-            </button>
+            </Button>
           )}
           {can(user, "admin") && !s.locked && (
-            <button className="danger" onClick={() => remove(s)}>
+            <Button variant="danger" onClick={() => remove(s)}>
               Delete
-            </button>
+            </Button>
           )}
         </div>
       ),
@@ -1936,11 +2104,7 @@ export function SuitesPage({ user }: { user: User }) {
                 }}
               />
             )}
-            {canEdit && (
-              <button className="primary" onClick={openNew}>
-                New suite
-              </button>
-            )}
+            {canEdit && <Button onClick={openNew}>New suite</Button>}
           </div>
         )}
       </div>
@@ -1948,6 +2112,7 @@ export function SuitesPage({ user }: { user: User }) {
         tabs={[
           { id: "suites", label: "Suites" },
           { id: "prompts", label: "Prompt sets" },
+          { id: "system-prompts", label: "System prompts" },
         ]}
         active={tab}
         onChange={chooseTab}
@@ -1955,6 +2120,8 @@ export function SuitesPage({ user }: { user: User }) {
       {dialog.node}
       {tab === "prompts" ? (
         <PromptSetsTab user={user} />
+      ) : tab === "system-prompts" ? (
+        <SystemPromptsTab user={user} />
       ) : (
         <>
           <ErrorBox error={error} />

@@ -8,13 +8,15 @@ export type PickOption = {
   detail?: string;
   search?: string;
   disabled?: boolean;
+  struck?: boolean; // shown struck through: a choice that exists but is not allowed here
+  muted?: boolean; // greyed out but still pickable (an offline agent: the test waits for it)
 };
 
 /** Lists longer than this get a search box (typing narrows the list); shorter ones only open and pick. */
 const SEARCH_FROM = 8;
 
 /**
- * The app's one dropdown (react-select, chosen by the owner on 2026-11-24; every pick list uses it,
+ * The app's one dropdown (react-select; every pick list uses it,
  * so they all look and work the same). Open it and pick; a list of more than 7 options also lets
  * you type to narrow it (the library's own filter, over the label with its #ID, the second line and
  * `search`). `multi` picks several, kept in the order they were picked. `compact` = as wide as its
@@ -74,8 +76,8 @@ export function SearchSelect({
         filterOption={createFilter({ stringify: (o) => `${o.label} ${o.data.detail ?? ""} ${o.data.search ?? ""}` })}
         formatOptionLabel={(o, meta) =>
           meta.context === "menu" && o.detail ? (
-            <div>
-              <div>{o.label}</div>
+            <div className={o.muted ? "pick-muted" : undefined}>
+              <div className={o.struck ? "struck" : undefined}>{o.label}</div>
               <div className="pick-detail">{o.detail}</div>
             </div>
           ) : (

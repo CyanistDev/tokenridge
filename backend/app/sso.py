@@ -21,8 +21,8 @@ from authlib.integrations.starlette_client import OAuth
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .db import AppSetting, CaCert, Group, User, now
 from . import secret_box, tls
+from .db import AppSetting, CaCert, Group, User, now
 
 log = logging.getLogger("tokenridge.sso")
 SETTINGS_KEY = "sso"
@@ -198,6 +198,10 @@ def groups_from_claims(claims: dict, claim_name: str) -> list[str]:
     return sorted({str(group).strip().lstrip("/") for group in value if str(group).strip()})
 
 
+class UsernameTaken(ValueError):
+    """The provider's username belongs to a local account."""
+
+
 def sign_in(db: Session, settings: dict, claims: dict) -> User:
     """Find or create the user for these token claims and sync their groups."""
     # 1. Who is it? The provider's subject id is stable even if the username changes.
@@ -207,7 +211,7 @@ def sign_in(db: Session, settings: dict, claims: dict) -> User:
     if user is None:
         clash = db.scalar(select(User).where(User.username == username))
         if clash:
-            raise ValueError(
+            raise UsernameTaken(
                 f"The username '{username}' is already used by a local account. "
                 "Ask an admin to rename or delete that account."
             )

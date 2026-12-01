@@ -11,7 +11,7 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from . import engines, stats, vllm_metrics
 from .db import Run, iso
@@ -39,8 +39,9 @@ GREY = colors.HexColor("#64748b")
 
 def summary_levels(run: Run) -> list[dict]:
     """Per-concurrency averages, request results in "metrics" and vLLM numbers in "server".
-    Computed from the stages while a run is still going."""
-    if run.summary:
+    Computed from the stages while a run is still going, or when it ended without a summary (its
+    summary may hold only "details_deleted_at" from Storage)."""
+    if run.summary and "by_concurrency" in run.summary:
         return [stats.split_old_level(level) for level in run.summary["by_concurrency"]]
     return stats.summarize_by_concurrency(
         [
@@ -49,6 +50,7 @@ def summary_levels(run: Run) -> list[dict]:
                 "repetition": s.repetition,
                 "values": _request_values(s),
                 "server": vllm_metrics.flatten(s.vllm),
+                "server_restarted": bool((s.vllm or {}).get("restarted")),
             }
             for s in run.stages
         ],
@@ -64,113 +66,235 @@ def _request_values(stage) -> dict:
 # ------------------------------------------------------------------ CSV
 
 
+# Text starting with these is run as a formula by Excel and similar tools (CSV injection).
+FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+
+
+def safe_cell(value):
+    """A ' in front of text that a spreadsheet would run as a formula; numbers stay numbers."""
+    return "'" + value if isinstance(value, str) and value.startswith(FORMULA_START) else value
+
+
+# CSV names for the app's own metric names that do not explain themselves (the app keeps its names inside).
+CSV_NAMES = {
+    "req_tokens_per_s": "stream_tokens_per_s",  # tokens per second inside one answer, after its first token
+    "tokens_per_s": "stream_tokens_per_s",
+    "offset_s": "sent_at_s",  # seconds from the stage start until the request was sent
+    "cancelled_at_end": "cut_at_time_limit",  # requests still running when a fixed-time stage ended
+}
+
+
+def csv_name(key: str) -> str:
+    """The column name of a metric key: "req_tokens_per_s_p50_mean" -> "stream_tokens_per_s_p50_mean"."""
+    for old, new in CSV_NAMES.items():
+        if key == old or key.startswith(old + "_"):
+            return new + key[len(old) :]
+    return key
+
+
+class SafeCsvWriter:
+    def __init__(self, buffer: io.StringIO):
+        self.writer = csv.writer(buffer)
+
+    def writerow(self, row) -> None:
+        self.writer.writerow([safe_cell(value) for value in row])
+
+    def header(self, names) -> None:
+        self.writerow([csv_name(name) for name in names])
+
+
+class RowCollector:
+    """Takes the rows of one run like SafeCsvWriter, but keeps them, for a file of several runs."""
+
+    def __init__(self):
+        self.names: list[str] = []
+        self.rows: list[list] = []
+
+    def header(self, names) -> None:
+        self.names = list(names)
+
+    def writerow(self, row) -> None:
+        self.rows.append(list(row))
+
+
 def run_csv(run: Run, kind: str, requests: list) -> str:
     buffer = io.StringIO()
-    writer = csv.writer(buffer)
+    _write_run(run, kind, requests, SafeCsvWriter(buffer))
+    return buffer.getvalue()
 
-    if kind == "requests":
-        stage_by_id = {s.id: s for s in run.stages}
-        writer.writerow(
-            [
-                "run_id",
-                "run_name",
-                "repetition",
-                _level_column(run),
-                "offset_s",
-                "ok",
-                "status_code",
-                "ttft_ms",
-                "latency_ms",
-                "itl_ms",
-                "tokens_per_s",
-                "prompt_tokens",
-                "completion_tokens",
-                "error",
-            ]
-        )
-        for r in requests:
-            stage = stage_by_id[r.stage_id]
-            writer.writerow(
-                [
-                    run.id,
-                    run.name,
-                    stage.repetition,
-                    stage.concurrency,
-                    round(r.offset_s, 4),
-                    r.ok,
-                    r.status_code,
-                    r.ttft_ms,
-                    r.latency_ms,
-                    r.itl_ms,
-                    r.tokens_per_s,
-                    r.prompt_tokens,
-                    r.completion_tokens,
-                    r.error,
-                ]
-            )
 
+def test_csv(parts: list[tuple[Run, list]], kind: str) -> str:
+    """The same file as run_csv for every run of a test, one after another. "run_label" says which run a
+    row is from; a column only some runs have is empty for the others. parts: each run and its requests
+    or readings."""
+    tables = []
+    for run, requests in parts:
+        table = RowCollector()
+        _write_run(run, kind, requests, table)
+        tables.append((run, table))
+    names: list[str] = []
+    for _, table in tables:
+        names += [name for name in table.names if name not in names]
+    buffer = io.StringIO()
+    writer = SafeCsvWriter(buffer)
+    after_name = names.index("run_name") + 1
+    writer.header([*names[:after_name], "run_label", *names[after_name:]])
+    for run, table in tables:
+        for row in table.rows:
+            values = dict(zip(table.names, row, strict=False))
+            cells = [values.get(name, "") for name in names]
+            writer.writerow([*cells[:after_name], run.variant or "", *cells[after_name:]])
+    return buffer.getvalue()
+
+
+def _write_run(run: Run, kind: str, requests: list, writer: SafeCsvWriter | RowCollector) -> None:
+    if kind == "timeline":
+        _timeline_rows(run, requests, writer)
+    elif kind == "requests":
+        _request_rows(run, requests, writer)
     elif kind in ("stages", "server"):
-        # stages = request results per stage; server = vLLM metrics per stage.
-        if kind == "stages":
-            rows = [_request_values(s) for s in run.stages]
-        else:
-            rows = [vllm_metrics.flatten(s.vllm) for s in run.stages]
-        keys = _ordered_keys(rows)
-        writer.writerow(["run_id", "run_name", "endpoint", "model", "repetition", _level_column(run), *keys])
-        for stage, row in zip(run.stages, rows):
-            writer.writerow(
-                [
-                    run.id,
-                    run.name,
-                    run.endpoint_name,
-                    run.model,
-                    stage.repetition,
-                    stage.concurrency,
-                    *[row.get(k, "") for k in keys],
-                ]
-            )
+        _stage_rows(run, kind, writer)
+    else:
+        _summary_rows(run, writer)
 
-    else:  # summary: one row per concurrency level, mean and std over the repetitions
-        levels = summary_levels(run)
-        cache_test = engines.is_cache_test(run.config)
-        if cache_test:
-            # KV cache filling: one row for the cold repetition and one for the warm ones per count.
-            levels = [
-                {**level[part], "concurrency": level["concurrency"], "part": part}
-                for level in levels
-                for part in ("cold", "warm")
-                if level.get(part, {}).get("repetitions")
-            ]
-        keys = _ordered_keys([level["metrics"] for level in levels])
-        header = [
+
+def _request_rows(run: Run, requests: list, writer: SafeCsvWriter | RowCollector) -> None:
+    stage_by_id = {s.id: s for s in run.stages}
+    writer.header(
+        [
             "run_id",
             "run_name",
-            "endpoint",
-            "model",
-            "suite",
+            "repetition",
             _level_column(run),
-            *(["cold_or_warm"] if cache_test else []),
-            "repetitions",
+            "offset_s",
+            "ok",
+            "status_code",
+            "ttft_ms",
+            "latency_ms",
+            "itl_ms",
+            "tokens_per_s",
+            "prompt_tokens",
+            "completion_tokens",
+            "error",
         ]
-        for key in keys:
-            header += [f"{key}_mean", f"{key}_std"]
-        writer.writerow(header)
-        for level in levels:
-            row = [
+    )
+    for r in requests:
+        stage = stage_by_id[r.stage_id]
+        writer.writerow(
+            [
+                run.id,
+                run.name,
+                stage.repetition,
+                stage.concurrency,
+                round(r.offset_s, 4),
+                r.ok,
+                r.status_code,
+                r.ttft_ms,
+                r.latency_ms,
+                r.itl_ms,
+                r.tokens_per_s,
+                r.prompt_tokens,
+                r.completion_tokens,
+                r.error,
+            ]
+        )
+
+
+def _stage_rows(run: Run, kind: str, writer: SafeCsvWriter | RowCollector) -> None:
+    """stages = request results per stage; server = vLLM metrics per stage."""
+    if kind == "stages":
+        rows = [_request_values(s) for s in run.stages]
+    else:
+        rows = [vllm_metrics.flatten(s.vllm) for s in run.stages]
+    keys = _ordered_keys(rows)
+    writer.header(["run_id", "run_name", "endpoint", "model", "repetition", _level_column(run), *keys])
+    for stage, row in zip(run.stages, rows, strict=False):
+        writer.writerow(
+            [
                 run.id,
                 run.name,
                 run.endpoint_name,
                 run.model,
-                run.suite_name,
-                level["concurrency"],
-                *([level["part"]] if cache_test else []),
-                level["repetitions"],
+                stage.repetition,
+                stage.concurrency,
+                *[row.get(k, "") for k in keys],
             ]
-            for key in keys:
-                value = level["metrics"].get(key)
-                row += [value["mean"], value["std"]] if value else ["", ""]
-            writer.writerow(row)
-    return buffer.getvalue()
+        )
+
+
+def _summary_rows(run: Run, writer: SafeCsvWriter | RowCollector) -> None:
+    """One row per concurrency level, mean and std over the repetitions."""
+    levels = summary_levels(run)
+    cache_test = engines.is_cache_test(run.config)
+    if cache_test:
+        # KV cache filling: one row for the cold repetition and one for the warm ones per count.
+        levels = [
+            {**level[part], "concurrency": level["concurrency"], "part": part}
+            for level in levels
+            for part in ("cold", "warm")
+            if level.get(part, {}).get("repetitions")
+        ]
+    keys = _ordered_keys([level["metrics"] for level in levels])
+    server_keys = summary_server_keys(run, levels)
+    header = [
+        "run_id",
+        "run_name",
+        "endpoint",
+        "model",
+        "suite",
+        _level_column(run),
+        *(["cold_or_warm"] if cache_test else []),
+        "repetitions",
+    ]
+    for key in [*keys, *server_keys]:
+        header += [f"{key}_mean", f"{key}_std"]
+    writer.header(header)
+    for level in levels:
+        row = [
+            run.id,
+            run.name,
+            run.endpoint_name,
+            run.model,
+            run.suite_name,
+            level["concurrency"],
+            *([level["part"]] if cache_test else []),
+            level["repetitions"],
+        ]
+        for key in keys:
+            value = level["metrics"].get(key)
+            row += [value["mean"], value["std"]] if value else ["", ""]
+        for key in server_keys:
+            value = (level.get("server") or {}).get(key)
+            row += [value["mean"], value["std"]] if value else ["", ""]
+        writer.writerow(row)
+
+
+def summary_server_keys(run: Run, levels: list[dict]) -> list[str]:
+    """vLLM server columns of the Summary file: the metrics the suite asked for (or the default list) and
+    any others the run recorded. A run without server readings gets the same columns, empty, so files of
+    different runs line up."""
+    asked = (run.config.get("vllm") or {}).get("metrics") or vllm_metrics.DEFAULT_METRICS
+    recorded = {key for level in levels for key in (level.get("server") or {})}
+    return _ordered_keys([dict.fromkeys([*vllm_metrics.summary_keys(asked), *recorded])])
+
+
+def _timeline_rows(run: Run, samples: list, writer: SafeCsvWriter | RowCollector) -> None:
+    """One row per server reading (about every second): seconds since the run started, its stage, the values."""
+    stage_by_id = {s.id: s for s in run.stages}
+    keys = _ordered_keys([sample.data for sample in samples])
+    writer.header(["run_id", "run_name", "time_s", "repetition", _level_column(run), *keys])
+    for sample in samples:
+        stage = stage_by_id.get(sample.stage_id)
+        writer.writerow(
+            [
+                run.id,
+                run.name,
+                round(sample.t, 2),
+                stage.repetition if stage else "",
+                stage.concurrency if stage else "",
+                *[sample.data.get(k, "") for k in keys],
+            ]
+        )
 
 
 def _level_column(run: Run) -> str:
@@ -240,6 +364,14 @@ def _cold_warm_table(levels: list[dict], kv_cache: dict | None, small, h2) -> li
 
 def _server_settings(cfg: dict) -> dict:
     return {"enabled": True, "interval_s": cfg.get("scrape_interval_s", 1.0), "metrics": [], **(cfg.get("vllm") or {})}
+
+
+def system_prompt_text(cfg: dict) -> str:
+    """ "None", "Helpful assistant (28 characters)" or "Custom (120 characters)", as on the run page."""
+    text = cfg.get("system_prompt") or ""
+    if cfg.get("api_mode") != "chat" or not text:
+        return "None"
+    return f"{cfg.get('system_prompt_name') or 'Custom'} ({len(text):,} characters)"
 
 
 def _server_setting_text(cfg: dict) -> str:
@@ -341,44 +473,80 @@ def _chart(
     return drawing
 
 
+# Landscape A4 with the same margins in every PDF report.
+PAGE_LAYOUT = {
+    "pagesize": landscape(A4),
+    "leftMargin": 14 * mm,
+    "rightMargin": 14 * mm,
+    "topMargin": 12 * mm,
+    "bottomMargin": 12 * mm,
+}
+
+
 def run_pdf(run: Run) -> bytes:
+    return test_pdf([run])
+
+
+def test_pdf(runs: list[Run]) -> bytes:
+    """The full report of every run of a test, each starting on a new page."""
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
         buffer,
-        pagesize=landscape(A4),
-        leftMargin=14 * mm,
-        rightMargin=14 * mm,
-        topMargin=12 * mm,
-        bottomMargin=12 * mm,
-        title=f"Benchmark run {run.id}",
+        **PAGE_LAYOUT,
+        title=f"Benchmark run {runs[0].id}" if len(runs) == 1 else f"Benchmark test {runs[0].name}",
     )
+    story = []
+    for run in runs:
+        story += [PageBreak()] if story else []
+        story += _run_story(run)
+    doc.build(story)
+    return buffer.getvalue()
+
+
+def _run_story(run: Run) -> list:
+    """The report of one run."""
     styles = getSampleStyleSheet()
     h2 = styles["Heading2"]
     small = styles["BodyText"]
     small.fontSize = 8
     levels = summary_levels(run)
-    cfg = run.config
+    cache_test = engines.is_cache_test(run.config)
     summary = run.summary or {}
-    story = [Paragraph(f"TokenRidge benchmark report: {escape(run.name)}", styles["Title"])]
+    story = [Paragraph(f"TokenRidge benchmark report: {escape(run_title(run))}", styles["Title"])]
+    story += _what_was_tested(run, cache_test, small)
+    story += _level_results(levels, cache_test, summary, small, h2)
+    story += _result_charts(levels)
+    story += _server_results(run.config, levels, cache_test, small, h2)
+    story += _all_stages(run, cache_test, h2)
+    story += _common_errors(run, small, h2)
+    story += _reproduce_steps(summary, small, h2)
+    return story
 
-    # 1. What was tested.
-    cache_test = engines.is_cache_test(cfg)
+
+def _load_text(cfg: dict, cache_test: bool) -> str:
+    """How much load each level sends, in words."""
     if cache_test:
-        load = (
+        return (
             f"KV cache filling: each count of unique prompts once per repetition, count first, "
             f"at concurrency {cfg.get('cache_concurrency', 1)}"
         )
-    elif cfg["load_mode"] == "duration":
-        load = f"{cfg['duration_seconds']} s per level"
-    elif cfg["load_mode"] == "prompts":
-        load = f"each prompt once ({len(cfg['prompts'])} requests) per level"
-    elif cfg["load_mode"] == "per_stream":
-        load = f"each prompt x concurrency ({len(cfg['prompts'])} x level requests) per level"
-    else:
-        if cfg.get("requests_factor") is not None:
-            load = f"{cfg['requests_factor']:g} x concurrency requests per level (at least {cfg.get('requests_min') or len(cfg['prompts'])})"
-        else:
-            load = f"{cfg['requests_per_level']} requests per level"
+    if cfg["load_mode"] == "duration":
+        return f"{cfg['duration_seconds']} s per level"
+    if cfg["load_mode"] == "prompts":
+        return f"each prompt once ({len(cfg['prompts'])} requests) per level"
+    if cfg["load_mode"] == "per_stream":
+        return f"each prompt x concurrency ({len(cfg['prompts'])} x level requests) per level"
+    if cfg.get("requests_factor") is not None:
+        return f"{cfg['requests_factor']:g} x concurrency requests per level (at least {cfg.get('requests_min') or len(cfg['prompts'])})"
+    return f"{cfg['requests_per_level']} requests per level"
+
+
+def _what_was_tested(run: Run, cache_test: bool, small) -> list:
+    """1. What was tested."""
+    cfg = run.config
+    summary = run.summary or {}
+    load = _load_text(cfg, cache_test)
+    story = []
     info = [
         ["Run", f"#{run.id}  {run.name}", "Status", run.status + (f" - {run.error}" if run.error else "")],
         ["Endpoint", f"{run.endpoint_name}  ({run.endpoint_url})", "Model", run.model],
@@ -386,7 +554,7 @@ def run_pdf(run: Run) -> bytes:
         ["Started", iso(run.started_at) or "-", "Finished", iso(run.finished_at) or "-"],
         [
             "Engine",
-            f"{summary.get('engine_label', 'Built-in (retired)')} {summary.get('engine_version', '')}",
+            f"{engines.engine_label(cfg)} {summary.get('engine_version', '')}",
             "API",
             cfg["api_mode"],
         ],
@@ -399,13 +567,28 @@ def run_pdf(run: Run) -> bytes:
         ],
         ["Max tokens", str(cfg["max_tokens"]), "Temperature", str(cfg["temperature"])],
         ["Prompts", str(len(cfg["prompts"])), "Warm-up requests", str(cfg["warmup_requests"])],
+        ["System prompt", system_prompt_text(cfg), "", ""],
     ]
     info = [[Paragraph(escape(str(cell)), small) for cell in row] for row in info]
     story += [_table(info, col_widths=[35 * mm, 100 * mm, 35 * mm, 95 * mm], header=False), Spacer(1, 8)]
     if run.notes:
         story += [Paragraph(f"<b>Notes:</b> {escape(run.notes)}", small), Spacer(1, 6)]
+    return story
 
-    # 2. Results measured by the app, averaged over the repetitions.
+
+def _mean_and_spread(level, key, decimals=1):
+    """'mean ± std' - the std shows how much the repeated runs differ."""
+    """'mean ± std' - the std shows how much the repeated runs differ."""
+    stat = level["metrics"].get(key)
+    if not stat:
+        return "-"
+    text = _fmt(stat["mean"], decimals)
+    return f"{text} ± {_fmt(stat['std'], decimals)}" if stat["n"] > 1 else text
+
+
+def _level_results(levels: list, cache_test: bool, summary: dict, small, h2) -> list:
+    """2. Results measured by the app, averaged over the repetitions."""
+    story = []
     if cache_test:
         story += _cold_warm_table(levels, summary.get("kv_cache"), small, h2)
     story.append(
@@ -416,15 +599,6 @@ def run_pdf(run: Run) -> bytes:
             h2,
         )
     )
-
-    def pm(level, key, decimals=1):
-        """'mean ± std' - the std shows how much the repeated runs differ."""
-        stat = level["metrics"].get(key)
-        if not stat:
-            return "-"
-        text = _fmt(stat["mean"], decimals)
-        return f"{text} ± {_fmt(stat['std'], decimals)}" if stat["n"] > 1 else text
-
     rows = [
         [
             "Unique" if cache_test else "Concurrent",
@@ -447,13 +621,13 @@ def run_pdf(run: Run) -> bytes:
             [
                 level["concurrency"],
                 level["repetitions"],
-                pm(level, "requests_per_s", 2),
-                pm(level, "output_tokens_per_s"),
-                pm(level, "ttft_ms_p50"),
-                pm(level, "ttft_ms_p95"),
+                _mean_and_spread(level, "requests_per_s", 2),
+                _mean_and_spread(level, "output_tokens_per_s"),
+                _mean_and_spread(level, "ttft_ms_p50"),
+                _mean_and_spread(level, "ttft_ms_p95"),
                 _fmt(_mean(level, "ttft_ms_p99")),
-                pm(level, "latency_ms_p50", 0),
-                pm(level, "latency_ms_p95", 0),
+                _mean_and_spread(level, "latency_ms_p50", 0),
+                _mean_and_spread(level, "latency_ms_p95", 0),
                 _fmt(_mean(level, "latency_ms_p99"), 0),
                 _fmt(_mean(level, "itl_ms_mean"), 2),
                 _fmt(_mean(level, "req_tokens_per_s_mean")),
@@ -470,8 +644,13 @@ def run_pdf(run: Run) -> bytes:
         ),
         Spacer(1, 8),
     ]
+    return story
 
-    # 3. Charts.
+
+def _result_charts(levels: list) -> list:
+    """3. Charts."""
+    story = []
+
     def points(key, scale=1.0):
         return [(level["concurrency"], _mean(level, key, scale)) for level in levels if _mean(level, key) is not None]
 
@@ -499,8 +678,12 @@ def run_pdf(run: Run) -> bytes:
     ]
     # One table per row of charts, so the first row can stay on page 1.
     story += [Table([row]) for row in charts] + [Spacer(1, 8)]
+    return story
 
-    # 4. Server-side numbers from the vLLM metrics endpoint (kept apart from the request results).
+
+def _server_results(cfg: dict, levels: list, cache_test: bool, small, h2) -> list:
+    """4. Server-side numbers from the vLLM metrics endpoint (kept apart from the request results)."""
+    story = []
     story.append(Paragraph("Server metrics (vLLM /metrics, mean of repetitions)", h2))
     columns = [
         column for column in SERVER_COLUMNS if any(key in level["server"] for level in levels for key in column[1])
@@ -530,8 +713,12 @@ def run_pdf(run: Run) -> bytes:
     else:
         story.append(Paragraph("No server metrics were available for this endpoint.", small))
     story.append(Spacer(1, 8))
+    return story
 
-    # 5. Every single stage.
+
+def _all_stages(run: Run, cache_test: bool, h2) -> list:
+    """5. Every single stage."""
+    story = []
     story.append(Paragraph("All stages", h2))
     rows = [
         [
@@ -568,7 +755,11 @@ def run_pdf(run: Run) -> bytes:
             ]
         )
     story.append(_table(rows))
+    return story
 
+
+def _common_errors(run: Run, small, h2) -> list:
+    story = []
     errors = (run.summary or {}).get("top_errors") or []
     if errors:
         story += [
@@ -579,7 +770,11 @@ def run_pdf(run: Run) -> bytes:
                 col_widths=[20 * mm, 245 * mm],
             ),
         ]
+    return story
 
+
+def _reproduce_steps(summary: dict, small, h2) -> list:
+    story = []
     reproduce = summary.get("reproduce")
     if reproduce:
         mono = ParagraphStyle("mono", parent=small, fontName="Courier", fontSize=7, leading=9)
@@ -595,9 +790,7 @@ def run_pdf(run: Run) -> bytes:
                 Paragraph(f"<b>{escape(title)}</b>", small),
                 Paragraph("<br/>".join(escape(line).replace(" ", "&nbsp;") for line in lines), mono),
             ]
-
-    doc.build(story)
-    return buffer.getvalue()
+    return story
 
 
 # ------------------------------------------------------------------ comparison of several runs
@@ -619,18 +812,44 @@ def peak_level(levels: list[dict]) -> dict | None:
     return max(with_value, key=lambda level: level["metrics"]["output_tokens_per_s"]["mean"], default=None)
 
 
+def _compare_rows(run: Run) -> list[dict]:
+    """The levels of a run for the Compare CSV; KV cache filling: cold and warm as their own rows (their
+    average together would hide what the test measures)."""
+    levels = summary_levels(run)
+    if not engines.is_cache_test(run.config):
+        return levels
+    return [
+        {**level[part], "concurrency": level["concurrency"], "part": part}
+        for level in levels
+        for part in ("cold", "warm")
+        if level.get(part, {}).get("repetitions")
+    ]
+
+
 def compare_csv(runs: list[Run]) -> str:
-    """One row per run and concurrency level: mean and std of every request metric."""
+    """One row per run and level (KV cache filling: per count, cold and warm apart): mean and std of every
+    request metric, then of every vLLM server metric."""
     buffer = io.StringIO()
-    writer = csv.writer(buffer)
-    levels_of = {run.id: summary_levels(run) for run in runs}
-    keys = _ordered_keys([level["metrics"] for run in runs for level in levels_of[run.id]])
-    header = ["run_id", "run_name", "label", "endpoint", "model", "suite", "engine", "concurrency", "repetitions"]
-    for key in keys:
+    writer = SafeCsvWriter(buffer)
+    rows_of = {run.id: _compare_rows(run) for run in runs}
+    rows = [row for run in runs for row in rows_of[run.id]]
+    metric_keys = _ordered_keys([row["metrics"] for row in rows])
+    server_keys = _ordered_keys([row.get("server") or {} for row in rows])
+    cache = [engines.is_cache_test(run.config) for run in runs]
+    mixed = any(cache) and not all(cache)
+    level_column = "level" if mixed else ("unique_prompts" if all(cache) else "concurrency")
+    header = ["run_id", "run_name", "label", "endpoint", "model", "suite", "engine"]
+    header += [
+        *(["test_type"] if mixed else []),
+        level_column,
+        *(["cold_or_warm"] if any(cache) else []),
+        "repetitions",
+    ]
+    for key in [*metric_keys, *server_keys]:
         header += [f"{key}_mean", f"{key}_std"]
-    writer.writerow(header)
-    for run in runs:
-        for level in levels_of[run.id]:
+    writer.header(header)
+    for run, cache_test in zip(runs, cache, strict=False):
+        for level in rows_of[run.id]:
             row = [
                 run.id,
                 run.name,
@@ -638,12 +857,17 @@ def compare_csv(runs: list[Run]) -> str:
                 run.endpoint_name,
                 run.model,
                 run.suite_name,
-                (run.summary or {}).get("engine_label", ""),
+                engines.engine_label(run.config),
+                *(["kv_cache_filling" if cache_test else "concurrency"] if mixed else []),
                 level["concurrency"],
+                *([level.get("part", "")] if any(cache) else []),
                 level["repetitions"],
             ]
-            for key in keys:
+            for key in metric_keys:
                 value = level["metrics"].get(key)
+                row += [value["mean"], value["std"]] if value else ["", ""]
+            for key in server_keys:
+                value = (level.get("server") or {}).get(key)
                 row += [value["mean"], value["std"]] if value else ["", ""]
             writer.writerow(row)
     return buffer.getvalue()
@@ -655,11 +879,7 @@ def compare_pdf(runs: list[Run]) -> bytes:
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
         buffer,
-        pagesize=landscape(A4),
-        leftMargin=14 * mm,
-        rightMargin=14 * mm,
-        topMargin=12 * mm,
-        bottomMargin=12 * mm,
+        **PAGE_LAYOUT,
         title="Benchmark comparison",
     )
     styles = getSampleStyleSheet()
@@ -688,7 +908,7 @@ def compare_pdf(runs: list[Run]) -> bytes:
                 run_cell(run),
                 Paragraph(f"{escape(run.endpoint_name)}<br/>{escape(run.model)}", small),
                 Paragraph(escape(run.suite_name), small),
-                (run.summary or {}).get("engine_label", ""),
+                engines.engine_label(run.config),
                 Paragraph(
                     ("Unique prompts " if engines.is_cache_test(cfg) else "")
                     + ", ".join(str(c) for c in engines.stage_levels(cfg)),
@@ -767,6 +987,33 @@ def compare_pdf(runs: list[Run]) -> bytes:
             )
             for run in runs
         ]
+
+    # Concurrency tests and KV cache filling tests cannot share a chart (their levels are concurrent
+    # requests against counts of unique prompts): list the runs by type instead.
+    if len({engines.is_cache_test(run.config) for run in runs}) > 1:
+        rows = [["Run", "Test type", "Levels"]] + [
+            [
+                run_cell(run),
+                "KV cache filling" if engines.is_cache_test(run.config) else "Concurrency",
+                ", ".join(str(level["concurrency"]) for level in levels_of[run.id])
+                + (" unique prompts" if engines.is_cache_test(run.config) else " concurrent requests"),
+            ]
+            for run in runs
+        ]
+        story += [
+            Spacer(1, 8),
+            Paragraph("No charts: concurrency and KV cache filling tests are mixed", h2),
+            Paragraph(
+                "Concurrency tests measure at numbers of concurrent requests; KV cache filling tests at counts "
+                "of unique prompts. Their levels mean different things, so they cannot be drawn on one chart. "
+                "Compare each type on its own to see charts.",
+                small,
+            ),
+            Spacer(1, 4),
+            _table(rows, col_widths=[110 * mm, 40 * mm, 110 * mm]),
+        ]
+        doc.build(story)
+        return buffer.getvalue()
 
     charts = [
         [

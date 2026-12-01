@@ -1,4 +1,4 @@
-// Admin only. Tabs: trusted CA certificates, SSO sign-in. Users and groups are on the Access page.
+// Admin only. Tabs: trusted CA certificates, agents, SSO sign-in and more. Users and groups are on the Access page.
 import { FormEvent, useState } from "react";
 import { api } from "../api";
 import { NAME_MAX } from "../constants";
@@ -13,20 +13,27 @@ import {
   Tabs,
   useDialog,
   useHashTab,
+  useAction,
   useLoad,
 } from "../components";
 import { SsoTab } from "./SsoSettings";
 import { useAiPage } from "../ai";
-import { DefaultsTab, PausesTab, PlannedTab, StorageTab } from "./SettingsTabs";
+import { DefaultsTab, PlannedTab, StorageTab, TasksTab } from "./SettingsTabs";
+import { AgentsTab } from "./AgentsSettings";
+import { KubeconfigsTab } from "./KubeconfigSettings";
+import { Button } from "@/components/ui/button";
 
-// Tabs of the Settings page; each is kept in the address (#sso, #defaults, ...) so links and reloads open it.
+// Tabs of the Settings page, in the order a new install is set up; each is kept in
+// the address (#sso, #defaults, ...) so links and reloads open it. The first one opens without a hash.
 const TABS = [
+  { id: "agents", label: "Agents" },
   { id: "certs", label: "Trusted certificates" },
   { id: "sso", label: "SSO sign-in" },
+  { id: "kubeconfigs", label: "Kubeconfigs" },
   { id: "defaults", label: "Suite defaults" },
-  { id: "storage", label: "Storage" },
+  { id: "tasks", label: "Tasks" },
   { id: "planned", label: "Planned tests" },
-  { id: "pauses", label: "Pauses" },
+  { id: "storage", label: "Storage" },
 ] as const;
 type TabId = (typeof TABS)[number]["id"];
 
@@ -43,22 +50,18 @@ type CaCert = {
 function CaForm({ onClose, onSaved }: { onClose: () => void; onSaved: () => void }) {
   const [name, setName] = useState("");
   const [pem, setPem] = useState("");
-  const [error, setError] = useState("");
+  const action = useAction();
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    try {
-      await api("/settings/ca-certs", "POST", { name, pem });
-      onSaved();
-    } catch (e) {
-      setError((e as Error).message);
-    }
+    const ok = await action.run(() => api("/settings/ca-certs", "POST", { name, pem }));
+    if (ok) onSaved();
   }
 
   return (
     <Modal title="Add trusted CA certificate" onClose={onClose}>
       <form onSubmit={submit} className="stack">
-        <ErrorBox error={error} />
+        <ErrorBox error={action.error} />
         <Field label="Name" hint={<CharCount value={name} max={NAME_MAX} />}>
           <input
             value={name}
@@ -89,10 +92,10 @@ function CaForm({ onClose, onSaved }: { onClose: () => void; onSaved: () => void
           onChange={(e) => e.target.files?.[0]?.text().then(setPem)}
         />
         <div className="modal-foot">
-          <button type="button" onClick={onClose}>
+          <Button variant="outline" type="button" onClick={onClose}>
             Cancel
-          </button>
-          <button className="primary">Add certificate</button>
+          </Button>
+          <Button>Add certificate</Button>
         </div>
       </form>
     </Modal>
@@ -106,7 +109,7 @@ export function SettingsPage() {
   // The tab is kept in the address (#sso) so links and reloads open the right one.
   const [tab, chooseTab] = useHashTab<TabId>(
     TABS.map((t) => t.id),
-    "certs",
+    TABS[0].id,
   );
   const dialog = useDialog();
 
@@ -174,9 +177,9 @@ export function SettingsPage() {
       noSort: true,
       render: (c) => (
         <div className="text-right">
-          <button className="danger" onClick={() => removeCert(c)}>
+          <Button variant="danger" onClick={() => removeCert(c)}>
             Remove
-          </button>
+          </Button>
         </div>
       ),
     },
@@ -194,7 +197,11 @@ export function SettingsPage() {
       </div>
       <Tabs tabs={[...TABS]} active={tab} onChange={chooseTab} />
       {dialog.node}
-      {tab === "sso" ? (
+      {tab === "agents" ? (
+        <AgentsTab />
+      ) : tab === "kubeconfigs" ? (
+        <KubeconfigsTab />
+      ) : tab === "sso" ? (
         <SsoTab />
       ) : tab === "defaults" ? (
         <DefaultsTab />
@@ -202,8 +209,8 @@ export function SettingsPage() {
         <StorageTab />
       ) : tab === "planned" ? (
         <PlannedTab />
-      ) : tab === "pauses" ? (
-        <PausesTab />
+      ) : tab === "tasks" ? (
+        <TasksTab />
       ) : (
         <div className="stack">
           <section>
@@ -211,13 +218,11 @@ export function SettingsPage() {
               <div>
                 <h2 className="m-0">Trusted CA certificates</h2>
                 <div className="muted small">
-                  Trusted for every HTTPS endpoint, in addition to the public CAs. Use this for a company CA or a
-                  self-signed server.
+                  Trusted for every HTTPS endpoint and for curl and helm tasks, in addition to the public CAs. Use this
+                  for a company CA or a self-signed server.
                 </div>
               </div>
-              <button className="primary" onClick={() => setAdding(true)}>
-                Add certificate
-              </button>
+              <Button onClick={() => setAdding(true)}>Add certificate</Button>
             </div>
             <ErrorBox error={certs.error} />
             <div className="card flush">

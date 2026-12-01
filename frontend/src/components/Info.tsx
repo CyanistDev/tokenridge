@@ -21,6 +21,30 @@ export function Info({
   wide?: boolean;
   warn?: boolean;
 }) {
+  return (
+    <HoverTip text={text} content={content} wide={wide} className={"info-icon" + (warn ? " warn" : "")} role="note">
+      {warn ? "!" : "i"}
+    </HoverTip>
+  );
+}
+
+/** The same floating tip as Info, shown when hovering or focusing `children` (for example a
+ *  disabled button that says why it is off). Use it instead of the browser's `title` text. */
+export function HoverTip({
+  text,
+  content,
+  wide,
+  className,
+  role,
+  children,
+}: {
+  text: string;
+  content?: ReactNode;
+  wide?: boolean;
+  className?: string;
+  role?: string;
+  children: ReactNode;
+}) {
   const [open, setOpen] = useState(false);
   const icon = useRef<HTMLSpanElement>(null);
   const tip = useRef<HTMLSpanElement>(null);
@@ -45,17 +69,17 @@ export function Info({
   return (
     <span
       ref={icon}
-      className={"info-icon" + (warn ? " warn" : "")}
+      className={className}
       tabIndex={0}
-      role="note"
+      role={role}
       aria-label={text}
-      onClick={(e) => e.preventDefault()}
+      onClick={role === "note" ? (e) => e.preventDefault() : undefined}
       onMouseEnter={() => setOpen(true)}
       onFocus={() => setOpen(true)}
       onMouseLeave={() => setOpen(false)}
       onBlur={() => setOpen(false)}
     >
-      {warn ? "!" : "i"}
+      {children}
       {open && (
         <span
           ref={tip}
@@ -85,7 +109,7 @@ function HelpLine({ line }: { line: string }) {
   );
 }
 
-/** Help text as the owner wants it: one line = one point. Text with line breaks becomes a
+/** Help text: one line = one point. Text with line breaks becomes a
  *  bullet list, each line's leading "Label:" in bold. A first line without a label (when the
  *  others have one, or when it ends with ":") stays a sentence above the list. A one-line text
  *  stays as written, with a leading "Label:" in bold too. */

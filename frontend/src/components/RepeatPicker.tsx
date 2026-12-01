@@ -94,7 +94,7 @@ export function RepeatPicker({
         label={repeat === "once" ? "Start at" : "First start"}
         hint={`Your time (${TIME_ZONE}).`}
         info={
-          "The test waits on the Planned page and starts by itself at this time.\nThe app must be running then.\nIf another test is still running, it waits in the queue.\nA repeating test starts at the first time of its schedule from here on."
+          "The test starts by itself at this time (the app must be running).\nIf another test is running, it waits its turn."
         }
       >
         <input type="datetime-local" value={startAt} onChange={(e) => onStartAt(e.target.value)} required />

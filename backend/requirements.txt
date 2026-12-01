@@ -14,3 +14,4 @@ certifi
 authlib>=1.6,<2          # OpenID Connect (SSO) sign-in
 croniter>=6,<7           # cron expressions of repeating planned tests
 alembic>=1.18,<2         # database migrations (backend/app/migrations)
+pyyaml>=6,<7             # reads kubeconfigs (checked before they are stored)

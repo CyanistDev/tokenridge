@@ -11,7 +11,7 @@ export const levelsOf = (c: SuiteConfig): number[] => (isCacheTest(c) ? (c.cache
 export const loadTypeLabel = (c?: { load_type?: string; load_mode?: string } | null) =>
   isCacheTest(c)
     ? "KV cache filling"
-    : // Concurrency also names what each level sends (owner, 2026-11-24), e.g. "Concurrency (Each prompt once)".
+    : // Concurrency also names what each level sends, e.g. "Concurrency (Each prompt once)".
       c?.load_mode && LOAD_MODE_NAMES[c.load_mode]
       ? `Concurrency (${LOAD_MODE_NAMES[c.load_mode]})`
       : "Concurrency";
@@ -56,9 +56,36 @@ export const approxTokens = (characters: number) => Math.ceil(characters / 4);
 export const runTitle = (run: { name: string; variant?: string }) =>
   run.variant ? `${run.name} · ${run.variant}` : run.name;
 
-/** How a run status is shown: the stored names, except "saved" (Save for later), shown as "never run" (owner). */
+/** How a run status is shown: the stored names, except "saved" (Save for later), shown as "never run". */
 export function statusLabel(status: string): string {
   return status === "saved" ? "never run" : status;
+}
+
+/** Runs that still have to start, continue or end. */
+export const UNFINISHED = ["queued", "running", "paused"];
+
+export type StatusColour = "good" | "busy" | "waiting" | "bad" | "none";
+
+/** Green: done well. Teal (as in the status badge): running. Yellow: waiting. Red: canceled or failed. */
+export const STATUS_COLOUR: Record<string, StatusColour> = {
+  completed: "good",
+  running: "busy",
+  queued: "waiting",
+  paused: "waiting",
+  saved: "waiting",
+  cancelled: "bad",
+  failed: "bad",
+};
+
+/** Status of a set: running or queued while any of its runs is; completed when all are. */
+export function statusOfSet(runs: { status: string }[]): string {
+  const has = (status: string) => runs.some((r) => r.status === status);
+  if (has("running")) return "running";
+  if (has("paused")) return "paused"; // waits for Continue after a "Pause after" line
+  if (runs.every((r) => r.status === "saved")) return "saved"; // saved for later, waits for Run
+  if (has("queued")) return "queued";
+  if (runs.every((r) => r.status === "completed")) return "completed";
+  return has("failed") ? "failed" : "cancelled";
 }
 
 export function fmt(value: number | null | undefined, decimals = 1): string {
@@ -66,16 +93,30 @@ export function fmt(value: number | null | undefined, decimals = 1): string {
   return value.toLocaleString("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
 }
 
-/** The one way dates are shown, in the browser's own format.
- *  long: date and time with seconds (lists, run pages); short: e.g. "11/24/26, 9:05 AM" (time pickers);
- *  date: a day without a time (certificate expiry), read in UTC so the day does not shift. */
-export function fmtDate(iso: string | null | undefined, style: "long" | "short" | "date" = "long"): string {
+/** The one way dates are shown: always day.month.year and a 24-hour clock, whatever the
+ *  browser's language.
+ *  long: "30.12.2026 23:10:05" (run pages, hover titles); minutes: "30.12.2026 23:10" (planned
+ *  start times, set to the minute); short and compact: "30.12.26 23:10" (lists, time pickers);
+ *  date: "30.12.2026", a day without a time (certificate expiry), read in UTC so the day does not shift. */
+export function fmtDate(
+  iso: string | null | undefined,
+  style: "long" | "minutes" | "short" | "date" | "compact" = "long",
+): string {
   if (!iso) return "–";
-  if (style === "date") return new Date(iso).toLocaleDateString([], { timeZone: "UTC" });
-  return style === "short"
-    ? new Date(iso).toLocaleString([], { dateStyle: "short", timeStyle: "short" })
-    : new Date(iso).toLocaleString();
+  const d = new Date(iso);
+  const two = (n: number) => String(n).padStart(2, "0");
+  if (style === "date") return `${two(d.getUTCDate())}.${two(d.getUTCMonth() + 1)}.${d.getUTCFullYear()}`;
+  const year = style === "short" || style === "compact" ? two(d.getFullYear() % 100) : String(d.getFullYear());
+  const day = `${two(d.getDate())}.${two(d.getMonth() + 1)}.${year}`;
+  const time = `${two(d.getHours())}:${two(d.getMinutes())}`;
+  return style === "long" ? `${day} ${time}:${two(d.getSeconds())}` : `${day} ${time}`;
 }
+
+/** "AIPerf" for "NVIDIA AIPerf": the engine's name without its maker, for narrow columns. */
+export const shortEngineName = (label: string) => label.replace(/^NVIDIA /, "");
+
+/** How many prompts a suite sends: counted, or given by a brief suites list (texts left out). */
+export const promptCount = (c: { prompts: string[]; prompt_count?: number }) => c.prompt_count ?? c.prompts.length;
 
 export function fmtDuration(start: string | null, end: string | null): string {
   if (!start) return "–";
@@ -86,6 +127,21 @@ export function fmtDuration(start: string | null, end: string | null): string {
   return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 }
 
+/** "1 hour 2 minutes 5 seconds": a duration in words (parts that are 0 are left out). */
+export function fmtDurationWords(start: string, end: string | null): string {
+  const total = Math.max(
+    0,
+    Math.round(((end ? new Date(end) : new Date()).getTime() - new Date(start).getTime()) / 1000),
+  );
+  const parts: [number, string][] = [
+    [Math.floor(total / 3600), "hour"],
+    [Math.floor((total % 3600) / 60), "minute"],
+    [total % 60, "second"],
+  ];
+  const words = parts.filter(([n]) => n > 0).map(([n, unit]) => `${n} ${unit}${n === 1 ? "" : "s"}`);
+  return words.join(" ") || "0 seconds";
+}
+
 export const mean = (level: Level, key: string, scale = 1): number | null =>
   level.metrics[key] ? level.metrics[key].mean * scale : null;
 
@@ -94,9 +150,29 @@ export const serverMean = (level: Level, key: string, scale = 1): number | null 
   level.server?.[key] ? level.server[key].mean * scale : null;
 
 /** What happens when a paused set's wait for Continue is over, in whole minutes:
- *  "Auto continue in 42 min" or "Cancelled in 42 min" (Settings -> Pauses decides which). */
-export function pauseWaitNote(pausedUntil: string | null | undefined, whenOver: string | null | undefined): string {
+ *  "Auto continue in 42 min" or "Cancelled in 42 min" (Settings -> Tasks decides which);
+ *  as part of a sentence: "will auto continue in 42 min". */
+export function pauseWaitNote(
+  pausedUntil: string | null | undefined,
+  whenOver: string | null | undefined,
+  style: "short" | "sentence" = "short",
+): string {
   if (!pausedUntil) return "";
   const minutes = Math.max(1, Math.ceil((new Date(pausedUntil).getTime() - Date.now()) / 60000));
+  if (style === "sentence") {
+    return `will ${whenOver === "cancel" ? "cancel the rest" : "auto continue"} in ${minutes} min`;
+  }
   return `${whenOver === "cancel" ? "Cancelled" : "Auto continue"} in ${minutes} min`;
+}
+
+/** A run's system prompt in a few words: "None", "Helpful assistant (28 characters)" or "Custom (120 characters)".
+ *  Completions requests send none, whatever the suite chose. */
+export function systemPromptText(config: {
+  api_mode: string;
+  system_prompt: string;
+  system_prompt_name?: string;
+}): string {
+  if (config.api_mode !== "chat" || !config.system_prompt) return "None";
+  const size = `${fmt(config.system_prompt.length, 0)} characters`;
+  return `${config.system_prompt_name || "Custom"} (${size})`;
 }

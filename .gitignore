@@ -7,3 +7,7 @@ certs/*
 !certs/README.txt
 test-model/tls/
 .env.bak*
+
+# Test reports, scripts and backups (local only, never public)
+/test-reports/
+*.tsbuildinfo

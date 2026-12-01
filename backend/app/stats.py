@@ -55,7 +55,7 @@ def summarize_by_concurrency(stages: list[dict], cold_warm: bool = False) -> lis
     """Average the repetitions of each concurrency level.
 
     `stages` items look like {"concurrency": 4, "values": {request metric: number},
-    "server": {vLLM metric: number}}. Request results (measured by the engine) and
+    "server": {vLLM metric: number}, "server_restarted": bool}. Request results (measured by the engine) and
     server metrics (reported by vLLM) are averaged and kept apart:
       {"concurrency", "repetitions", "metrics": {...requests...}, "server": {...vLLM...}}
     cold_warm (KV cache filling, where "concurrency" is the count of unique prompts): each level
@@ -76,6 +76,8 @@ def summarize_by_concurrency(stages: list[dict], cold_warm: bool = False) -> lis
                 "server": _average([stage.get("server") or {} for stage in reps]),
             }
         )
+        if any(stage.get("server_restarted") for stage in reps):
+            summary[-1]["server_restarted"] = True  # its server numbers count from the restart
         if cold_warm:
             for part, chosen in (
                 ("cold", [s for s in reps if s.get("repetition") == 1]),
