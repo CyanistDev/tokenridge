@@ -1,4 +1,4 @@
-// Admin only. Tabs: trusted CA certificates, agents, SSO sign-in and more. Users and groups are on the Access page.
+// Admin only. Tabs: trusted CA certificates, agents, SSO (OpenID Connect) and more. Users and groups are on the Access page.
 import { FormEvent, useState } from "react";
 import { api } from "../api";
 import { NAME_MAX } from "../constants";
@@ -18,7 +18,7 @@ import {
 } from "../components";
 import { SsoTab } from "./SsoSettings";
 import { useAiPage } from "../ai";
-import { DefaultsTab, PlannedTab, StorageTab, TasksTab } from "./SettingsTabs";
+import { AuditTab, DefaultsTab, PlannedTab, StorageTab, TasksTab } from "./SettingsTabs";
 import { AgentsTab } from "./AgentsSettings";
 import { KubeconfigsTab } from "./KubeconfigSettings";
 import { Button } from "@/components/ui/button";
@@ -28,12 +28,13 @@ import { Button } from "@/components/ui/button";
 const TABS = [
   { id: "agents", label: "Agents" },
   { id: "certs", label: "Trusted certificates" },
-  { id: "sso", label: "SSO sign-in" },
+  { id: "sso", label: "SSO (OpenID Connect)" },
   { id: "kubeconfigs", label: "Kubeconfigs" },
   { id: "defaults", label: "Suite defaults" },
   { id: "tasks", label: "Tasks" },
   { id: "planned", label: "Planned tests" },
   { id: "storage", label: "Storage" },
+  { id: "audit", label: "Audit log" },
 ] as const;
 type TabId = (typeof TABS)[number]["id"];
 
@@ -207,6 +208,8 @@ export function SettingsPage() {
         <DefaultsTab />
       ) : tab === "storage" ? (
         <StorageTab />
+      ) : tab === "audit" ? (
+        <AuditTab />
       ) : tab === "planned" ? (
         <PlannedTab />
       ) : tab === "tasks" ? (

@@ -17,6 +17,7 @@ from .db import AppSetting
 
 DEFAULTS: dict[str, dict] = {
     "suite_defaults": {
+        "load_type": "concurrency",  # the load type a new suite starts with
         "engine": "guidellm",
         "max_tokens": 128,
         "concurrency_levels": [1, 2, 4, 8],
@@ -40,6 +41,16 @@ DEFAULTS: dict[str, dict] = {
         },
     },
     "storage": {"keep_details_days": 0},  # 0 = keep forever
+    # Settings -> Audit log: off by default; when on, the event types it records (audit.py) and how long it
+    # keeps them (0 = forever).
+    "audit": {
+        "enabled": False,
+        "changes": True,
+        "sign_ins": True,
+        "failed_sign_ins": True,
+        "agent_sign_ups": True,
+        "keep_days": 365,
+    },
     "planned_tests": {"missed": "wait", "wait_minutes": 5},
     # Settings -> Tasks. max_wait_minutes: the longest custom task (a pause's wait, a kubectl / helm /
     # curl task); max_run_minutes: the longest endpoint task (one run). 0 = no limit.

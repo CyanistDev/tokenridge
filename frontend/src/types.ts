@@ -77,6 +77,10 @@ export type SuiteConfig = {
   prompts: string[];
   /** Suites lists (?brief=true): the number of prompts, whose texts are left out. */
   prompt_count?: number;
+  /** Brief suite lists only: how many pictures the prompts carry. */
+  picture_count?: number;
+  /** Picture ids per prompt (from prompt sets with pictures; missing = text only). */
+  prompt_images?: number[][];
   max_tokens: number;
   temperature: number;
   concurrency_levels: number[];
@@ -125,6 +129,9 @@ export type Suite = {
 
 /** A prompt set. Lists carry the count, total size and a preview of the first prompt; `prompts`
  * (each up to 1,000,000 characters) only comes when one set is opened. Built-in sets are locked. */
+/** A picture on a prompt (stored once by the server; the file itself is /api/pictures/{id}). */
+export type Picture = { id: number; media_type: string; width: number; height: number; size: number };
+
 export type PromptSet = {
   id: number;
   name: string;
@@ -135,6 +142,10 @@ export type PromptSet = {
   characters: number;
   preview: string;
   prompts?: string[];
+  /** How many pictures the prompts carry together (0 = a text-only set). */
+  pictures: number;
+  /** Picture ids per prompt, in the order of `prompts` (only with the full set). */
+  prompt_images?: number[][];
   created_by: string;
   created_at: string;
   updated_at: string;
@@ -168,6 +179,8 @@ export type Reproduce = {
   level?: number;
   /** Which system prompt is sent and where (Show command only; runs have system_prompt_note). */
   system_prompt?: string;
+  /** Show command: the prompts have pictures, so Download gives a .zip. */
+  pictures?: boolean;
 };
 
 /** One stage's server numbers: counter growth, histogram summaries, gauge readings. */
@@ -444,4 +457,34 @@ export type Kubeconfig = {
   clusters: { name: string; server: string }[];
   created_by: string;
   created_at: string;
+};
+
+/** One line of the Audit log page (GET /audit). details: the item as JSON before and after (an edit,
+ *  with the names of the changed fields), only after (created) or only before (deleted); or other facts
+ *  such as the ids of the runs started. Secrets are "(hidden)". */
+export type AuditDetails = {
+  before?: Record<string, unknown>;
+  after?: Record<string, unknown>;
+  changed?: string[];
+  [other: string]: unknown;
+};
+export type AuditEvent = {
+  id: number;
+  at: string;
+  username: string;
+  action: string;
+  target_kind: string;
+  target_id: number | null;
+  target_name: string;
+  details: AuditDetails;
+  address: string;
+};
+/** Settings -> Audit log: the event types recorded and how long they are kept (GET / PUT /settings/audit). */
+export type AuditSettings = {
+  enabled: boolean; // off by default
+  changes: boolean;
+  sign_ins: boolean;
+  failed_sign_ins: boolean;
+  agent_sign_ups: boolean;
+  keep_days: number; // 0 = keep forever
 };

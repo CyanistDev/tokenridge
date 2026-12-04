@@ -58,6 +58,7 @@ function SystemPromptForm({
         setLoaded(true);
       })
       .catch((e) => setLoadError(e.message));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- load once per prompt; a refreshed list must not overwrite unsaved edits
   }, [systemPrompt?.id]);
 
   async function submit(event: FormEvent) {
@@ -168,8 +169,12 @@ export function SystemPromptsTab({ user }: { user: User }) {
       danger: true,
     });
     if (!yes) return;
-    await api(`/system-prompts/${systemPrompt.id}`, "DELETE").catch((e) => setError(e.message));
-    reload();
+    try {
+      await api(`/system-prompts/${systemPrompt.id}`, "DELETE");
+      reload();
+    } catch (e) {
+      setError((e as Error).message);
+    }
   }
   async function clone(systemPrompt: SystemPrompt) {
     try {
@@ -252,7 +257,6 @@ export function SystemPromptsTab({ user }: { user: User }) {
             rows={data}
             columns={columns}
             rowKey={(s) => s.id}
-            defaultSort={{ key: "created_at", desc: true }}
             storageKey="system-prompts"
             empty="No system prompts yet."
             selection={

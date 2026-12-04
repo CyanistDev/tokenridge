@@ -176,3 +176,17 @@ export function systemPromptText(config: {
   const size = `${fmt(config.system_prompt.length, 0)} characters`;
   return `${config.system_prompt_name || "Custom"} (${size})`;
 }
+
+/** 2_400 -> "2 KB", 3_500_000 -> "3.3 MB" (sizes of files, pictures, the database). */
+export function sizeText(bytes: number | null): string {
+  if (bytes === null) return "unknown";
+  if (bytes < 1024 * 1024) return `${fmt(bytes / 1024, 0)} KB`;
+  if (bytes < 1024 ** 3) return `${fmt(bytes / 1024 ** 2, 1)} MB`;
+  return `${fmt(bytes / 1024 ** 3, 2)} GB`;
+}
+
+/** Newest (highest id) first, built-in items mixed in by their id: the order of pickers.
+ * Lists keep the server's order instead (your own items first, built-ins at the bottom). */
+export function newestFirst<T extends { id: number }>(items: T[] | null | undefined): T[] {
+  return [...(items ?? [])].sort((a, b) => b.id - a.id);
+}

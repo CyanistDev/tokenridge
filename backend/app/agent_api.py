@@ -8,6 +8,7 @@ agent key and job tokens are never accepted on user routes (auth.current_user do
 """
 
 import asyncio
+import logging
 import threading
 import time
 from collections import deque
@@ -18,13 +19,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import agents, engines, settings_store, stats, tls, tool_access, tool_commands, vllm_metrics
+from . import agents, audit, engines, pictures, settings_store, stats, tls, tool_access, tool_commands, vllm_metrics
 from .db import (
     Agent,
     CaCert,
     Endpoint,
     Kubeconfig,
     MetricSample,
+    PromptImage,
     RequestResult,
     Run,
     SessionDep,
@@ -33,6 +35,8 @@ from .db import (
     now,
 )
 from .dispatch import dispatcher
+
+log = logging.getLogger("tokenridge.agent_api")
 
 router = APIRouter(prefix="/api/agent")
 
@@ -144,10 +148,20 @@ def register(request: Request, db: SessionDep, body: RegisterIn | None = None):
         with _signup_lock:
             _recent_failures(address).append(time.monotonic())
         db.rollback()
+        audit.record("", "Agent sign-up failed: unknown sign-up token", address=address, category="agent_sign_ups")
         raise HTTPException(401, "Unknown sign-up token") from None
     if body.fresh:
         dispatcher.agent_restarted(db, agent)  # a new agent process: what the old one ran is gone
     db.commit()
+    audit.record(
+        f"agent {agent.name}",
+        "Agent signed up",
+        "agent",
+        agent.id,
+        agent.name,
+        address=address,
+        category="agent_sign_ups",
+    )
     return {"agent_id": agent.id, "name": agent.name, "key": key}
 
 
@@ -269,6 +283,7 @@ def claim_run(agent_id: int) -> dict | None:
             **tasks_of(db, run),
         }
         db.commit()  # the token's hash
+        log.info("run %s started on agent %s (%s)", run.id, agent.name, engine)
         return job
 
 
@@ -300,6 +315,17 @@ def task_result(body: TaskResultIn, run: JobRun, db: SessionDep):
         return  # a retry after a lost answer: this task's result is already saved
     run.task_results = [*saved, body.model_dump()]
     db.commit()
+
+
+@router.get("/runs/{run_id}/pictures/{picture_id}")
+def run_picture(picture_id: int, run: JobRun, db: SessionDep):
+    """A picture of this run's prompts (only those: the job token opens nothing else)."""
+    if picture_id not in pictures.ids_of((run.config or {}).get("prompt_images")):
+        raise HTTPException(404, "Not a picture of this run")
+    picture = db.get(PromptImage, picture_id)
+    if picture is None:
+        raise HTTPException(404, "Picture not found")
+    return Response(picture.data, media_type=picture.media_type)
 
 
 class ProgressIn(BaseModel):
@@ -364,6 +390,9 @@ def add_stage(body: StageIn, run: JobRun, db: SessionDep):
     db.add_all(RequestResult(run_id=run.id, stage_id=stage.id, **r.model_dump()) for r in body.results)
     db.add_all(MetricSample(run_id=run.id, stage_id=stage.id, t=s.t, data=s.data) for s in body.samples)
     db.commit()
+    log.info(
+        "run %s: level %s repetition %s saved (%s requests)", run.id, body.level, body.repetition, len(body.results)
+    )
 
 
 class FinishIn(BaseModel):
@@ -407,6 +436,7 @@ def finish(body: FinishIn, run: JobRun, db: SessionDep):
     if cache_test:
         run.summary["kv_cache"] = body.kv_cache  # {"tokens", "prefix_caching"} or None
     db.commit()
+    log.info("run %s ended: %s%s", run.id, body.status, f" ({body.error[:200]})" if body.error else "")
     dispatcher.run_finished(db, run.id)
 
 

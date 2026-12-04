@@ -77,8 +77,12 @@ export function PlannedPage({ user }: { user: User }) {
   const others = (data ?? []).filter((p) => !p.enabled);
 
   async function setEnabled(test: PlannedTest, enabled: boolean) {
-    await api(`/schedules/${test.id}`, "PATCH", { enabled }).catch((e) => setError(e.message));
-    reload();
+    try {
+      await api(`/schedules/${test.id}`, "PATCH", { enabled });
+      reload();
+    } catch (e) {
+      setError((e as Error).message);
+    }
   }
   async function remove(test: PlannedTest) {
     const yes = await dialog.confirm({
@@ -88,8 +92,12 @@ export function PlannedPage({ user }: { user: User }) {
       danger: true,
     });
     if (!yes) return;
-    await api(`/schedules/${test.id}`, "DELETE").catch((e) => setError(e.message));
-    reload();
+    try {
+      await api(`/schedules/${test.id}`, "DELETE");
+      reload();
+    } catch (e) {
+      setError((e as Error).message);
+    }
   }
 
   const table = (rows: PlannedTest[], isUpcoming: boolean) => {

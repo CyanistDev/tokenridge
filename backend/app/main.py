@@ -12,7 +12,8 @@ from fastapi import FastAPI, HTTPException
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.sessions import SessionMiddleware
@@ -20,6 +21,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from . import agent_api, ai, config, engines, vllm_metrics
 from .agent_api import MAX_BODY_BYTES
 from .api import router
+from .audit import AuditTrail
 from .auth import ReaderUser, create_initial_admin
 from .builtin_prompts import seed_builtin_sets, seed_builtin_suites, seed_builtin_system_prompts
 from .db import SessionLocal, Suite, cap_names, now, upgrade_schema
@@ -347,6 +349,10 @@ class SameSiteChanges:
         await self.app(scope, receive, send)
 
 
+# The app uses none of these browser features: a page or script injected into it cannot either.
+PERMISSIONS_POLICY = b"camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+
+
 class SecurityHeaders:
     """Adds the browser security headers to every response. Plain ASGI (not BaseHTTPMiddleware), so
     the streamed AI answers pass through unchanged."""
@@ -362,6 +368,7 @@ class SecurityHeaders:
             (b"x-content-type-options", b"nosniff"),
             (b"x-frame-options", b"DENY"),
             (b"referrer-policy", b"same-origin"),
+            (b"permissions-policy", PERMISSIONS_POLICY),
         ]
         if not scope["path"].startswith(NO_CSP_PATHS):
             extra.append((b"content-security-policy", CONTENT_SECURITY_POLICY.encode()))
@@ -384,6 +391,8 @@ app = FastAPI(
     docs_url=None,
     openapi_url=None,
 )
+# Innermost: sees the signed-in user and the answer before it is compressed.
+app.add_middleware(AuditTrail)
 app.add_middleware(BodyLimit)
 app.add_middleware(SameSiteChanges)
 app.add_middleware(SecurityHeaders)
@@ -415,7 +424,15 @@ def api_docs(_: ReaderUser):
 
 @app.get("/api/health")
 def health():
-    return {"ok": True}  # signed-in users see the database type on the About page
+    # Docker's health check: healthy only while the database answers. The answer never names the
+    # database (signed-in users see its type on the About page).
+    try:
+        with SessionLocal() as db:
+            db.execute(text("SELECT 1"))
+    except SQLAlchemyError as exc:
+        logging.getLogger("tokenridge").error("health check: the database does not answer: %s", exc)
+        return JSONResponse({"ok": False}, status_code=503)
+    return {"ok": True}
 
 
 class LongCacheStaticFiles(StaticFiles):

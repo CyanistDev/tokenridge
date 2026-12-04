@@ -567,6 +567,7 @@ export function AiPanel({ user }: { user: User }) {
     if (!all) return;
     const known = (choice === "custom" && allowCustom) || all.some((e) => e.id === choice);
     if (!known) setChoice(all.find((e) => e.ai_default)?.id ?? null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only when the endpoints load; picking another endpoint must not run it again
   }, [endpoints.data]);
   useEffect(() => store(CHOICE_KEY, choice === null ? null : String(choice)), [choice]);
   useEffect(() => store(THINKING_KEY, thinking), [thinking]);
@@ -603,6 +604,7 @@ export function AiPanel({ user }: { user: User }) {
       takePrompt();
       send(prompt);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per question handed over (no button passes one today; Ask AI only opens the panel)
   }, [ai.open, ai.prompt]);
 
   // 4. Keep the newest message in view while it is written.

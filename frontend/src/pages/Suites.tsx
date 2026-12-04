@@ -2,7 +2,7 @@ import { FormEvent, useEffect, useState } from "react";
 import { useLocation, useSearchParams } from "react-router";
 import { api, can, downloadFile } from "../api";
 import { NAME_MAX, TEXT_MAX, ENGINE_LABELS, PROMPT_MAX } from "../constants";
-import { approxTokens, isCacheTest, levelsOf, loadTypeLabel, fmt, fmtDate, promptCount } from "../format";
+import { approxTokens, isCacheTest, levelsOf, loadTypeLabel, fmt, fmtDate, newestFirst, promptCount } from "../format";
 import { EXPLAIN, REQUEST_FIELDS_WARNING } from "../texts";
 import {
   Endpoint,
@@ -37,8 +37,10 @@ import {
   useHashTab,
   useAction,
   useLoad,
+  idColumn,
 } from "../components";
 import { PromptSetsTab } from "./PromptSets";
+import { PromptSetKindIcon, setKindText } from "../components/PromptPictures";
 import { SYSTEM_PROMPT_INFO, SystemPromptsTab } from "./SystemPrompts";
 import { AskAiButton } from "../components/AiPanel";
 import { useAiForm, useAiPage } from "../ai";
@@ -60,11 +62,11 @@ const DEFAULTS: SuiteConfig = {
   max_tokens: 128,
   temperature: 0,
   concurrency_levels: [1, 2, 4, 8],
-  load_mode: "prompts",
+  load_mode: "duration",
   requests_per_level: 20,
   requests_factor: 2,
   requests_min: null,
-  duration_seconds: 30,
+  duration_seconds: 120,
   repetitions: 3,
   warmup_requests: 5,
   request_timeout_s: 120,
@@ -82,6 +84,25 @@ const DEFAULTS: SuiteConfig = {
  * : short answers (output tokens fill the cache too), no warm-up, list order. */
 const CACHE_TEST_START: Partial<SuiteConfig> = { max_tokens: 16, warmup_requests: 0, random_order: false };
 
+export const LOAD_TYPE_OPTIONS = [
+  { value: "concurrency", label: "Concurrency" },
+  { value: "kv_cache", label: "KV cache filling" },
+];
+
+/** The values a suite takes when it becomes KV cache filling: its own starting values (at least 2
+ *  repetitions), for a new suite from Settings -> Suite defaults, KV cache filling section. */
+function cacheStart(config: SuiteConfig, cacheDefaults?: Partial<SuiteConfig>): Partial<SuiteConfig> {
+  return { ...CACHE_TEST_START, repetitions: Math.max(2, config.repetitions), ...cacheDefaults };
+}
+
+/** The values the load type switch keeps for the other type (so switching back gives them again). */
+const sharedValues = (config: SuiteConfig): Partial<SuiteConfig> => ({
+  max_tokens: config.max_tokens,
+  warmup_requests: config.warmup_requests,
+  random_order: config.random_order,
+  repetitions: config.repetitions,
+});
+
 /** Settings -> Suite defaults: the concurrency values, and the KV cache filling section. */
 type SuiteStartDefaults = Partial<SuiteConfig> & { kv_cache?: Partial<SuiteConfig> };
 
@@ -90,6 +111,7 @@ function concurrencyDefaults(defaults?: SuiteStartDefaults): Partial<SuiteConfig
   if (!defaults) return undefined;
   const copy = { ...defaults };
   delete copy.kv_cache;
+  delete copy.load_type;
   return copy;
 }
 
@@ -98,6 +120,13 @@ function concurrencyDefaults(defaults?: SuiteStartDefaults): Partial<SuiteConfig
 /** Plain text of the "Avoid prefix-cache hits" help (screen readers); the panel shows UniquePromptsHelp. */
 export const UNIQUE_PROMPTS_INFO =
   "Avoid prefix-cache hits. vLLM skips reading prompt beginnings it has seen before, so repeated prompts look faster than in real use. On: every request gets a random tag such as [k3f9a2] before its prompt. Every repetition gets new tags, used for all its levels; they are not saved.";
+
+const PICTURE_COPIES_TEXT =
+  "vLLM also remembers pictures it has read. With this switch on, every request also gets its own copy of each picture with one pixel changed (made on the agent for each level, saved as JPEG, not kept).";
+
+/** "Avoid prefix-cache hits" and the prompts' pictures (the note under prompt sets with pictures). */
+const PICTURE_COPIES_INFO =
+  "Pictures and the cache: vLLM remembers pictures it has read, so repeated pictures look faster than in real use.\nAvoid prefix-cache hits on: every request also gets its own copy of each picture, with one pixel changed (made on the agent for each level, saved as JPEG, not kept).\nOff: the same picture files are sent every time.";
 
 /** The "Avoid prefix-cache hits" help: sections with bold headings and lines between. */
 export function UniquePromptsHelp() {
@@ -116,6 +145,10 @@ export function UniquePromptsHelp() {
       </span>
       <hr />
       <span>
+        <b>Pictures:</b> {PICTURE_COPIES_TEXT}
+      </span>
+      <hr />
+      <span>
         <b>Off:</b> prompts are sent as they are; repeated prompts can be served from the cache.
       </span>
       <hr />
@@ -123,6 +156,10 @@ export function UniquePromptsHelp() {
         <b>How many tagged prompts:</b>
       </span>
       <ul className="tip-list">
+        <li>
+          <b>For a fixed time:</b> multiplier × highest level × seconds, at least 5,000. Example: 2 × 20 × 60 s = 2,400,
+          so 5,000. If they run out, GuideLLM ends the level early and AIPerf starts the list again (tags repeat).
+        </li>
         <li>
           <b>Each prompt once:</b> one per prompt. Example: 150 prompts at 20 concurrent = 150 tagged prompts, 20 in
           flight at a time (not 150 × 20 = 3,000).
@@ -133,10 +170,6 @@ export function UniquePromptsHelp() {
         </li>
         <li>
           <b>Each prompt × concurrency:</b> prompts × highest level, e.g. 150 × 20 = 3,000.
-        </li>
-        <li>
-          <b>For a fixed time:</b> multiplier × highest level × seconds, at least 5,000. Example: 2 × 20 × 60 s = 2,400,
-          so 5,000. If they run out, GuideLLM ends the level early and AIPerf starts the list again (tags repeat).
         </li>
       </ul>
       <hr />
@@ -294,7 +327,7 @@ const BIG_LEVEL_WARNING =
 
 /** Plain text of the "Each level sends" help (screen readers); the panel shows LoadModeHelp. */
 const LOAD_MODE_INFO =
-  "What each concurrency level sends: each prompt once, a fixed number of requests, each prompt × concurrency, or for a fixed time.";
+  "What each concurrency level sends: for a fixed time, each prompt once, a fixed number of requests, or each prompt × concurrency.";
 
 /** The "Each level sends" help: one bullet per type, the type name in bold. */
 function LoadModeHelp() {
@@ -302,6 +335,9 @@ function LoadModeHelp() {
     <>
       <span>What each concurrency level sends:</span>
       <ul className="tip-list">
+        <li>
+          <b>For a fixed time:</b> keep sending for that many minutes (good for long, steady measurements).
+        </li>
         <li>
           <b>Each prompt once:</b> every level sends every prompt one time, so all prompts are tested equally.
         </li>
@@ -314,13 +350,13 @@ function LoadModeHelp() {
           <b>Each prompt × concurrency:</b> every concurrent request sends every prompt once, e.g. 100 prompts at 50
           concurrent = 5,000 requests. Closest to many real users at high concurrency.
         </li>
-        <li>
-          <b>For a fixed time:</b> keep sending for that many seconds (good for long, steady measurements).
-        </li>
       </ul>
     </>
   );
 }
+
+const ROUGH_TOKENS_INFO =
+  "A rough guess: the prompts' characters ÷ 4.\nThe real count depends on the model's tokenizer and can be up to about twice as high: code, numbers and languages other than English take more tokens.\nExample: one suite showed about 33,000 here and the model counted 56,719.";
 
 /** Warning for a level that sends fewer requests than there are prompts. */
 const fewerThanPrompts = (total: number, prompts: number) =>
@@ -472,7 +508,9 @@ function CacheFillingOptions({
                         ))}
                       </tr>
                       <tr>
-                        <th scope="row">≈ Prompt tokens</th>
+                        <th scope="row">
+                          ≈ Prompt tokens (rough, can be 2× off) <Info text={ROUGH_TOKENS_INFO} />
+                        </th>
                         {valid.map((n) => (
                           <td key={n} className="num">
                             {promptCount ? fmt(countTokens(n), 0) : "–"}
@@ -573,7 +611,7 @@ export function ServerMetricsPicker({
   // A new suite starts with the important metrics switched on.
   useEffect(() => {
     if (isNew && catalog.data && value.metrics.length === 0) onChange({ ...value, metrics: defaults });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, when the metric list loads; after that the user's own picks (even none) stay
   }, [catalog.data]);
 
   const chosen = new Set(value.metrics);
@@ -870,6 +908,7 @@ function CommandWindow({ config, onClose }: { config: () => SuiteConfig | string
                     repetition={repetition}
                     onRepetition={setRepetition}
                     levelLabel={cacheTest ? "Unique prompts" : "Level"}
+                    pictures={data.pictures}
                     onDownload={(level, repetition) =>
                       downloadFile(
                         "/suites/command-file",
@@ -941,6 +980,19 @@ function startingConfig(suite: Suite | null, startDefaults?: SuiteStartDefaults)
   };
 }
 
+/** " · 15 pictures" for a set with pictures, "" without. */
+const picturesText = (promptSet: PromptSet) =>
+  promptSet.pictures ? ` · ${fmt(promptSet.pictures, 0)} picture${promptSet.pictures === 1 ? "" : "s"}` : "";
+
+/** The ticked prompt sets that have pictures on their prompts. */
+function pickedSetsWithPictures(config: SuiteConfig, promptSets?: PromptSet[] | null): PromptSet[] {
+  if (config.prompt_source !== "saved") return [];
+  return (config.prompt_set_ids ?? []).flatMap((id) => {
+    const promptSet = promptSets?.find((candidate) => candidate.id === id);
+    return promptSet?.pictures ? [promptSet] : [];
+  });
+}
+
 /** "10, 100 1000" -> ["10", "100", "1000"]. */
 const splitList = (text: string) => text.split(/[,\s]+/).filter(Boolean);
 
@@ -964,6 +1016,28 @@ function requestsForLevel(config: SuiteConfig, level: number, promptCount: numbe
 
 // ─── Suite form ──────────────────────────────────────────────────────────────
 
+/** The note shown when ticked prompt sets have pictures. */
+function PicturesNote({ config, sets }: { config: SuiteConfig; sets: PromptSet[] }) {
+  const names = sets.map((promptSet) => promptSet.name).join(", ");
+  if (config.api_mode !== "chat")
+    return (
+      <div className="alert mt-8" role="alert">
+        {names}: these prompts have pictures, which only Chat completions can send. Choose Chat completions under
+        Advanced settings, or prompt sets without pictures.
+      </div>
+    );
+  const tagged = !!config.unique_prompts || isCacheTest(config);
+  return (
+    <div className="alert warn mt-8">
+      {names}: these prompts have pictures. The endpoint needs a model that reads pictures (a vision model).{" "}
+      {tagged
+        ? "Avoid prefix-cache hits also gives every request its own copy of each picture."
+        : "The same picture files are sent every time."}
+      <Info text={PICTURE_COPIES_INFO} />
+    </div>
+  );
+}
+
 /** A suite the AI assistant proposed, opened in the suite window ("Open in form"). */
 type SuiteDraft = { name: string; description: string; config: SuiteConfig; suite_id?: number | null };
 
@@ -980,9 +1054,14 @@ function SuiteForm({
   onClose: () => void;
   onSaved: () => void;
 }) {
-  const start = draft
+  const plain = draft
     ? startingConfig(suite ? { ...suite, config: draft.config } : null, draft.config)
     : startingConfig(suite, defaults);
+  // A new suite starts in the load type of Settings -> Suite defaults (an AI draft keeps its own).
+  const startsAsCache = !suite && !draft && defaults?.load_type === "kv_cache";
+  const start: SuiteConfig = startsAsCache
+    ? { ...plain, ...cacheStart(plain, defaults?.kv_cache), load_type: "kv_cache" }
+    : plain;
   const engines = useLoad(() => api<EngineInfo[]>("/engines"), []);
   const promptSets = useLoad(() => api<PromptSet[]>("/prompt-sets"), []);
   const systemPrompts = useLoad(() => api<SystemPrompt[]>("/system-prompts"), []);
@@ -998,7 +1077,7 @@ function SuiteForm({
   const [showCommand, setShowCommand] = useState(false);
   // Load type: the other type's values of the shared fields (output tokens, warm-up, order,
   // repetitions), so switching back gives them again. null = not switched yet in this window.
-  const [otherType, setOtherType] = useState<Partial<SuiteConfig> | null>(null);
+  const [otherType, setOtherType] = useState<Partial<SuiteConfig> | null>(startsAsCache ? sharedValues(plain) : null);
   const action = useAction();
 
   const update = (changes: Partial<SuiteConfig>) => setConfig({ ...config, ...changes });
@@ -1013,20 +1092,9 @@ function SuiteForm({
 
   function changeType(next: "concurrency" | "kv_cache") {
     if (next === (config.load_type ?? "concurrency")) return;
-    const mine = {
-      max_tokens: config.max_tokens,
-      warmup_requests: config.warmup_requests,
-      random_order: config.random_order,
-      repetitions: config.repetitions,
-    };
-    // First switch to KV cache filling: its own starting values (at least 2 repetitions); a new
-    // suite takes them from Settings -> Suite defaults, KV cache filling section.
+    const mine = sharedValues(config);
     const cacheDefaults = suite ? undefined : defaults?.kv_cache;
-    const theirs =
-      otherType ??
-      (next === "kv_cache"
-        ? { ...CACHE_TEST_START, repetitions: Math.max(2, config.repetitions), ...cacheDefaults }
-        : {});
+    const theirs = otherType ?? (next === "kv_cache" ? cacheStart(config, cacheDefaults) : {});
     if (!otherType && next === "kv_cache" && cacheDefaults?.cache_counts)
       setCounts(cacheDefaults.cache_counts.join(", "));
     setOtherType(mine);
@@ -1167,10 +1235,7 @@ function SuiteForm({
                 ariaLabel="Load type"
                 value={config.load_type ?? "concurrency"}
                 onChange={(v: "concurrency" | "kv_cache") => changeType(v)}
-                options={[
-                  { value: "concurrency", label: "Concurrency" },
-                  { value: "kv_cache", label: "KV cache filling" },
-                ]}
+                options={LOAD_TYPE_OPTIONS}
               />
             </Field>
             {cacheTest ? (
@@ -1235,9 +1300,12 @@ function PromptsPart({
     return {
       value: promptSet.id,
       label: `${promptSet.locked ? "🔒 " : ""}#${promptSet.id} ${promptSet.name}`,
-      detail: `${promptSet.count} prompt${promptSet.count === 1 ? "" : "s"} · approx ${tokens} tokens${description}`,
+      icon: <PromptSetKindIcon pictures={promptSet.pictures} />,
+      search: setKindText(promptSet.pictures),
+      detail: `${promptSet.count} prompt${promptSet.count === 1 ? "" : "s"}${picturesText(promptSet)} · approx ${tokens} tokens${description}`,
     };
   };
+  const withPictures = pickedSetsWithPictures(config, promptSets);
   return (
     <div className="form-grid">
       <SystemPromptChoice config={config} set={set} update={update} systemPrompts={systemPrompts} />
@@ -1284,13 +1352,14 @@ function PromptsPart({
                 noOptions="No prompt set matches"
                 value={config.prompt_set_ids ?? []}
                 onChange={(ids: number[]) => set("prompt_set_ids", ids)}
-                options={(promptSets ?? []).map(setOption)}
+                options={newestFirst(promptSets).map(setOption)}
               />
             )}
             <span className="hint">
               Pick one or more sets; type to search by name, #ID or description. All their prompts are sent, set by set,
               in the order you pick them (left to right). Editing a set later changes it in every suite that uses it.
             </span>
+            {withPictures.length > 0 && <PicturesNote config={config} sets={withPictures} />}
           </>
         ) : (
           <>
@@ -1299,6 +1368,7 @@ function PromptsPart({
               onChange={(e) => setPrompts(e.target.value)}
               rows={4}
               required
+              placeholder={"Prompt #1\nPrompt #2"}
               aria-label="Custom prompts"
             />
             <span className="hint">One prompt per line.</span>
@@ -1386,7 +1456,7 @@ function SystemPromptChoice({ config, set, update, systemPrompts }: ConfigPart &
               noOptions="No system prompt matches"
               value={config.system_prompt_id ?? null}
               onChange={(id) => set("system_prompt_id", id)}
-              options={(systemPrompts ?? []).map(option)}
+              options={newestFirst(systemPrompts).map(option)}
             />
           )}
         </>
@@ -1489,19 +1559,17 @@ function LevelLoadBox({
               update({ load_mode: mode, ...(mode === "requests" ? { requests_factor: 2 } : {}) })
             }
             options={[
+              { value: "duration", label: "For a fixed time" },
               { value: "prompts", label: `Each prompt once (${promptCount} request${plural})` },
               { value: "requests", label: "A fixed number of requests" },
               { value: "per_stream", label: `Each prompt × concurrency (${promptCount} × level requests)` },
-              { value: "duration", label: "For a fixed time" },
             ]}
           />
         </div>
         {config.load_mode === "requests" && <RequestsPerLevel config={config} set={set} minRequests={minRequests} />}
         {config.load_mode === "duration" && (
           <>
-            <Field label="Seconds per level">
-              <ConfigNumber config={config} set={set} field="duration_seconds" />
-            </Field>
+            <MinutesPerLevel config={config} set={set} />
             <DurationEnd config={config} set={set} />
             {config.unique_prompts && <TagsPerStreamSecond config={config} set={set} levelList={levelList} />}
           </>
@@ -1532,7 +1600,7 @@ function RequestsPerLevel({ config, set, minRequests }: Omit<ConfigPart, "update
         <span className={"row" + (factorMode ? "" : " is-off")} style={{ gap: 8 }}>
           ×
           <NumberInput
-            step={0.5}
+            step={0.1}
             min={0.1}
             value={config.requests_factor ?? 2}
             disabled={!factorMode}
@@ -1618,7 +1686,7 @@ function TagsPerStreamSecond({ config, set, levelList }: Omit<ConfigPart, "updat
       }
     >
       <NumberInput
-        step={0.5}
+        step={0.1}
         min={0.1}
         value={perStreamSecond}
         onChange={(v) => set("tags_per_stream_second", v)}
@@ -1628,8 +1696,33 @@ function TagsPerStreamSecond({ config, set, levelList }: Omit<ConfigPart, "updat
   );
 }
 
+/** 6 -> "0.1 min", 120 -> "2 min", 4380 -> "1 h 13 min". */
+function timeText(seconds: number): string {
+  const minutes = seconds / 60;
+  if (minutes < 60) return `${fmt(minutes, Number.isInteger(minutes) ? 0 : 1)} min`;
+  const whole = Math.round(minutes);
+  return `${Math.floor(whole / 60)} h ${whole % 60} min`;
+}
+
+/** A fixed time is typed in minutes (steps of 0.1 = 6 s) and saved in seconds. */
+function MinutesPerLevel({ config, set }: Omit<ConfigPart, "update">) {
+  const minutes = Number((config.duration_seconds / 60).toFixed(2));
+  return (
+    <Field label="Minutes per level">
+      <NumberInput
+        step={0.1}
+        min={0.1}
+        max={60}
+        value={minutes}
+        onChange={(value) => set("duration_seconds", Math.round(value * 60))}
+        required
+      />
+    </Field>
+  );
+}
+
 /** Total requests per level for every mode, sideways: one column per level, scrolls when wide.
- *  A fixed time has no fixed count, so it shows the seconds. */
+ *  A fixed time has no fixed count, so it shows the seconds, and the time with all repetitions. */
 function TotalPerLevel({
   config,
   levelList,
@@ -1643,12 +1736,14 @@ function TotalPerLevel({
 }) {
   const shownLevels = levelList.filter((level) => Number(level) > 0);
   const fixedTime = config.load_mode === "duration";
+  const levelTime = config.duration_seconds * config.repetitions;
+  const wholeTime = levelTime * shownLevels.length;
   const totalCell = (level: string) => {
     const total = requestsForLevel(config, Number(level), promptCount, minRequests);
     if (total === null)
       return (
         <td key={level} className="num">
-          {config.duration_seconds} s
+          {timeText(config.duration_seconds)}
         </td>
       );
     // Warn when a level is very big, too small to send every prompt, or too small to keep its
@@ -1663,24 +1758,48 @@ function TotalPerLevel({
   };
   return (
     <div className="field full">
-      <span className="field-label">{fixedTime ? "Time per level" : "Total requests per level"}</span>
-      <div className="per-level-scroll">
-        <table className="per-level-table">
-          <tbody>
-            <tr>
-              <th scope="row">Concurrent requests</th>
-              {shownLevels.map((level) => (
-                <td key={level} className="num">
-                  {level}
-                </td>
-              ))}
-            </tr>
-            <tr>
-              <th scope="row">{fixedTime ? "Time per level" : "Total requests"}</th>
-              {shownLevels.map(totalCell)}
-            </tr>
-          </tbody>
-        </table>
+      <div className="per-level-box">
+        <div className="row justify-between">
+          <span className="field-label">{fixedTime ? "Time per level" : "Total requests per level"}</span>
+          {fixedTime && (
+            <span className="per-level-total">
+              Whole run: about {timeText(wholeTime)}
+              <Info
+                text={
+                  "Time per level × repetitions × levels.\nPlus the warm-up requests and the pauses between stages."
+                }
+              />
+            </span>
+          )}
+        </div>
+        <div className="per-level-scroll">
+          <table className="per-level-table">
+            <tbody>
+              <tr>
+                <th scope="row">Concurrent requests</th>
+                {shownLevels.map((level) => (
+                  <td key={level} className="num">
+                    {level}
+                  </td>
+                ))}
+              </tr>
+              <tr>
+                <th scope="row">{fixedTime ? "Time per level" : "Total requests"}</th>
+                {shownLevels.map(totalCell)}
+              </tr>
+              {fixedTime && (
+                <tr>
+                  <th scope="row">Total time ({config.repetitions} repetitions)</th>
+                  {shownLevels.map((level) => (
+                    <td key={level} className="num">
+                      {timeText(levelTime)}
+                    </td>
+                  ))}
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
       {fixedTime && (
         <span className="hint">
@@ -1753,7 +1872,7 @@ function AIPerfOptions({ config, update }: ConfigPart) {
           }
         >
           <NumberInput
-            step={0.5}
+            step={0.1}
             min={0}
             value={config.aiperf.request_rate}
             onChange={(v) => setOption("request_rate", v)}
@@ -1848,7 +1967,7 @@ function AdvancedSettings({
           label="Pause between stages (s)"
           info="Short rest between stages so one stage's leftovers do not affect the next."
         >
-          <ConfigNumber config={config} set={set} field="cooldown_s" step={0.5} />
+          <ConfigNumber config={config} set={set} field="cooldown_s" step={0.1} />
         </Field>
         <Field
           label="Extra request fields (JSON)"
@@ -1942,6 +2061,7 @@ export function SuitesPage({ user }: { user: User }) {
     setParams({}, { replace: true });
     chooseTab("suites");
     if (suite && canEdit) openSuite(suite);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per link or list load; the helpers are new on every render
   }, [params, data]);
 
   // "Open in form" on an AI assistant card: the suite window opens filled in with its proposal.
@@ -1957,6 +2077,7 @@ export function SuitesPage({ user }: { user: User }) {
     setDraft(form.data);
     setFormKey((k) => k + 1);
     setEditing(existing ?? "new");
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per navigation or list load; on every render it would reopen and reset the form
   }, [location.key, data]);
   useAiPage(tab === "prompts" ? "Test suites › Prompt sets tab" : "Test suites");
 
@@ -1977,11 +2098,16 @@ export function SuitesPage({ user }: { user: User }) {
       danger: true,
     });
     if (!yes) return;
-    await api(`/suites/${suite.id}`, "DELETE").catch((e) => setError(e.message));
-    reload();
+    try {
+      await api(`/suites/${suite.id}`, "DELETE");
+      reload();
+    } catch (e) {
+      setError((e as Error).message);
+    }
   }
 
   const columns: Column<Suite>[] = [
+    idColumn<Suite>(),
     {
       key: "name",
       label: "Name",
@@ -2131,7 +2257,6 @@ export function SuitesPage({ user }: { user: User }) {
                 rows={data}
                 columns={columns}
                 rowKey={(s) => s.id}
-                defaultSort={{ key: "created_at", desc: true }}
                 storageKey="suites"
                 empty="No test suites yet."
                 selection={

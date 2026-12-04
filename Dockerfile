@@ -53,6 +53,12 @@ RUN if [ -d /install/lib/python3.12/site-packages/guidellm-0.8.1.dist-info ]; th
         apt-get update && apt-get install -y --no-install-recommends patch && rm -rf /var/lib/apt/lists/* \
         && cd /install/lib/python3.12/site-packages && patch -p1 --fuzz=0 < /tmp/guidellm-0.8.1-shutdown.patch; \
     fi
+# AIPerf's "builtin" tokenizer is tiktoken's o200k_base, which tiktoken downloads from
+# openaipublic.blob.core.windows.net on first use. Fetched here (tiktoken checks its hash), so runs never
+# need the internet; the agent image points TIKTOKEN_CACHE_DIR at it.
+RUN PYTHONPATH=/install/lib/python3.12/site-packages TIKTOKEN_CACHE_DIR=/tiktoken \
+    python -c "import tiktoken; tiktoken.get_encoding('o200k_base')" \
+    && ls /tiktoken/*
 # Files the engines never use at run time: compiled caches (made again when needed), the packages'
 # own test suites, C headers and static libraries for building extensions, docs and man pages.
 RUN cd /install \
@@ -83,7 +89,8 @@ ARG APP_VERSION=""
 ENV APP_VERSION="$APP_VERSION" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    HOME=/home/agent
+    HOME=/home/agent \
+    TIKTOKEN_CACHE_DIR=/usr/local/share/tiktoken
 # Debian security updates of the base image, then a normal user. The engines keep small caches in the
 # home folder; runs use /tmp only. pip is not needed to run: removed (bash, cat and the usual tools stay).
 # curl is for curl tasks; kubectl and helm come from the agent-tools stage.
@@ -96,6 +103,7 @@ RUN apt-get update && apt-get upgrade -y --no-install-recommends \
 WORKDIR /agent
 COPY --from=agent-deps /install /usr/local
 COPY --from=agent-tools /tools/kubectl /tools/helm /usr/local/bin/
+COPY --from=agent-deps /tiktoken /usr/local/share/tiktoken
 # Only the shared code the agent needs (stage plans, engine commands, statistics, metrics, CAs).
 COPY backend/app/__init__.py backend/app/engines.py backend/app/stats.py backend/app/vllm_metrics.py backend/app/tls.py \
      backend/app/tool_process.py backend/app/tool_commands.py ./app/

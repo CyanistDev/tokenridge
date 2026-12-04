@@ -364,8 +364,12 @@ export function EndpointsPage({ user }: { user: User }) {
       danger: true,
     });
     if (!yes) return;
-    await api(`/endpoints/${endpoint.id}`, "DELETE").catch((e) => setError(e.message));
-    reloadAll();
+    try {
+      await api(`/endpoints/${endpoint.id}`, "DELETE");
+      reloadAll();
+    } catch (e) {
+      setError((e as Error).message);
+    }
   }
 
   /** "http", "verified" or "not verified": shown, sorted and filtered the same way. */

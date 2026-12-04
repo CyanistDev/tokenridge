@@ -22,21 +22,46 @@ export async function api<T = any>(
     body: body !== undefined ? JSON.stringify(body) : undefined,
     credentials: "same-origin",
   });
+  return answerOf<T>(response, path);
+}
+
+/** Send a file as the request body (a picture for a prompt), with its own type. */
+export async function uploadFile<T = unknown>(path: string, file: Blob): Promise<T> {
+  const response = await fetch("/api" + path, {
+    method: "POST",
+    headers: { "Content-Type": file.type || "application/octet-stream" },
+    body: file,
+    credentials: "same-origin",
+  });
+  return answerOf<T>(response, path);
+}
+
+async function answerOf<T>(response: Response, path: string): Promise<T> {
   if (!response.ok) {
-    let message = response.statusText;
-    try {
-      const detail = (await response.json()).detail;
-      // FastAPI validation errors come as a list of {loc, msg}.
-      message = Array.isArray(detail)
-        ? detail.map((d: { loc?: string[]; msg: string }) => `${d.loc?.slice(1).join(".")}: ${d.msg}`).join("; ")
-        : detail || message;
-    } catch {
-      /* body was not JSON */
-    }
+    const message = await errorText(response);
     if (response.status === 401 && !path.startsWith("/auth/")) window.dispatchEvent(new Event("signed-out"));
     throw new ApiError(response.status, message);
   }
   return response.json();
+}
+
+/** The server's reason for an error answer (FastAPI's detail), or the status text. */
+async function errorText(response: Response): Promise<string> {
+  try {
+    const detail = (await response.json()).detail;
+    // FastAPI validation errors come as a list of {loc, msg}.
+    return Array.isArray(detail)
+      ? detail.map((d: { loc?: string[]; msg: string }) => `${d.loc?.slice(1).join(".")}: ${d.msg}`).join("; ")
+      : detail || response.statusText;
+  } catch {
+    return response.statusText; // body was not JSON
+  }
+}
+
+/** The file name the server gave (filename* of Content-Disposition), e.g. a .zip in place of a .jsonl. */
+function serverFilename(response: Response): string | undefined {
+  const match = /filename\*=UTF-8''([^;]+)/i.exec(response.headers.get("Content-Disposition") ?? "");
+  return match ? decodeURIComponent(match[1]) : undefined;
 }
 
 /** Ask the API for a file (also with a POST body) and save it in the browser's downloads. */
@@ -47,10 +72,10 @@ export async function downloadFile(path: string, filename: string, method = "GET
     body: body !== undefined ? JSON.stringify(body) : undefined,
     credentials: "same-origin",
   });
-  if (!response.ok) throw new ApiError(response.status, response.statusText);
+  if (!response.ok) throw new ApiError(response.status, await errorText(response));
   const link = document.createElement("a");
   link.href = URL.createObjectURL(await response.blob());
-  link.download = filename;
+  link.download = serverFilename(response) ?? filename;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
 }

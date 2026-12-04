@@ -13,6 +13,7 @@ import {
   fmtDuration,
   shortEngineName,
   promptCount,
+  newestFirst,
 } from "../format";
 import { CloneData, Endpoint, PlannedTest, Run, Suite, User } from "../types";
 import {
@@ -30,6 +31,7 @@ import {
   StatusBadge,
   useAction,
   useLoad,
+  idColumn,
 } from "../components";
 import { describeLoad } from "./Suites";
 import { TaskList, entriesToRows, EntryRow, parseEntries } from "../components/TaskList";
@@ -78,12 +80,14 @@ function toRows(runs: Run[]): RunRow[] {
   return rows;
 }
 
-/** The New run window. With `clone` it opens filled in from an earlier run (Clone on the run page). */
+/** The New run window. With `clone` it opens filled in from an earlier run (Clone on the run page);
+ *  with `editOf` too, it edits that run saved for later and replaces it when saved. */
 function NewRunForm({
   onClose,
   onStarted,
   onPlanned,
   clone,
+  editOf,
   isAdmin,
 }: {
   isAdmin: boolean;
@@ -91,6 +95,7 @@ function NewRunForm({
   onStarted: (runs: Run[]) => void;
   onPlanned: () => void;
   clone?: CloneData;
+  editOf?: number;
 }) {
   const suites = useLoad(() => api<Suite[]>("/suites?brief=true"), []);
   const endpoints = useLoad(() => api<Endpoint[]>("/endpoints"), []);
@@ -102,7 +107,7 @@ function NewRunForm({
   const [agentId, setAgentId] = useState<number | null>(clone?.agent_id ?? null);
   const action = useAction();
   // "now" starts at once; "later" creates a planned test; "saved" keeps it until someone presses Run.
-  const [when, setWhen] = useState<"now" | "later" | "saved">(clone?.when ?? "now");
+  const [when, setWhen] = useState<"now" | "later" | "saved">(clone?.when ?? (editOf ? "saved" : "now"));
   const [startAt, setStartAt] = useState(() =>
     clone?.start_at ? toLocalInput(new Date(clone.start_at)) : defaultStartTime(),
   );
@@ -131,6 +136,8 @@ function NewRunForm({
     },
   });
 
+  const source = editOf ? "saved run" : "cloned run";
+
   async function submit(event: FormEvent) {
     event.preventDefault();
     await action.run(async () => {
@@ -139,7 +146,9 @@ function NewRunForm({
       if (agentId === null) throw new Error("Pick the agent that runs the test.");
       // Each run uses its endpoint's model (set on the Endpoints page).
       const body = { name, suite_id: suiteId, entries: parsed, notes, agent_id: agentId };
-      if (when === "later") {
+      if (editOf) {
+        onStarted(await api<Run[]>(`/runs/${editOf}/saved`, "PUT", { ...body, save_only: when === "saved" }));
+      } else if (when === "later") {
         // The browser turns the local time into an exact moment (with time zone) for the server.
         await api("/schedules", "POST", { ...body, run_at: new Date(startAt).toISOString(), repeat, cron });
         onPlanned();
@@ -150,21 +159,19 @@ function NewRunForm({
   }
 
   return (
-    <Modal title="Start a benchmark run" onClose={onClose} actions={<AskAiButton />}>
+    <Modal title={editOf ? "Edit saved run" : "Start a benchmark run"} onClose={onClose} actions={<AskAiButton />}>
       <form onSubmit={submit} className="stack">
         <ErrorBox error={action.error || suites.error || endpoints.error} />
-        {/* Clone: what could not be copied as it was. */}
+        {/* Clone or edit: what could not be copied as it was. */}
         {clone && clone.suite_id === null && (
-          <div className="alert info">The suite of the cloned run was deleted. Choose a suite.</div>
+          <div className="alert info">The suite of the {source} was deleted. Choose a suite.</div>
         )}
         {clone?.suite_changed && (
-          <div className="alert info">
-            The suite was changed after the cloned run. The clone uses its current settings.
-          </div>
+          <div className="alert info">The suite was changed after the {source}. Its current settings are used.</div>
         )}
         {clone && clone.missing_endpoints.length > 0 && (
           <div className="alert info">
-            Not cloned, because their endpoint was deleted: {clone.missing_endpoints.join(", ")}.
+            Left out, because their endpoint was deleted: {clone.missing_endpoints.join(", ")}.
           </div>
         )}
         <div className="form-grid">
@@ -188,7 +195,7 @@ function NewRunForm({
               required
               value={suiteId === "" ? null : suiteId}
               onChange={(id: number | null) => setSuiteId(id ?? "")}
-              options={(suites.data ?? []).map((s) => ({
+              options={newestFirst(suites.data).map((s) => ({
                 value: s.id,
                 label: `#${s.id} ${s.name}`,
                 detail: `${ENGINE_LABELS[s.config.engine]} · ${loadTypeLabel(s.config)} · ${describeLoad(s.config)}`,
@@ -207,6 +214,13 @@ function NewRunForm({
                 {suite.config.prompt_source === "saved" ? "prompt-set" : "custom"} prompt
                 {promptCount(suite.config) === 1 ? "" : "s"} · max {suite.config.max_tokens} output tokens
               </div>
+              {!!suite.config.picture_count && (
+                <div className="alert warn mt-8">
+                  The prompts of this suite have {fmt(suite.config.picture_count, 0)} picture
+                  {suite.config.picture_count === 1 ? "" : "s"}: every endpoint needs a model that reads pictures (a
+                  vision model).
+                </div>
+              )}
             </div>
           )}
           <div className="field full">
@@ -232,10 +246,12 @@ function NewRunForm({
               <label className="check">
                 <input type="radio" name="when" checked={when === "now"} onChange={() => setWhen("now")} /> Now
               </label>
-              <label className="check">
-                <input type="radio" name="when" checked={when === "later"} onChange={() => setWhen("later")} /> Start
-                later
-              </label>
+              {!editOf && (
+                <label className="check">
+                  <input type="radio" name="when" checked={when === "later"} onChange={() => setWhen("later")} /> Start
+                  later
+                </label>
+              )}
               <label className="check">
                 <input type="radio" name="when" checked={when === "saved"} onChange={() => setWhen("saved")} /> Save for
                 later
@@ -329,23 +345,28 @@ export function RunsPage({ user }: { user: User }) {
   // Clone (run page): /runs?clone=<id> opens the New run window filled in from that run.
   const [params, setParams] = useSearchParams();
   const [clone, setClone] = useState<CloneData | undefined>();
+  const [editOf, setEditOf] = useState<number | undefined>();
   const [cloneError, setCloneError] = useState("");
   useEffect(() => {
-    const cloneId = params.get("clone");
+    // Edit on the page of a run saved for later: /runs?edit=<id> opens it filled in, with its own name.
+    const editId = params.get("edit");
+    const cloneId = params.get("clone") ?? editId;
     if (!cloneId) return;
     setParams({}, { replace: true }); // a reload does not open it again
-    api<CloneData>(`/runs/${cloneId}/clone`).then(
+    api<CloneData>(`/runs/${cloneId}/clone${editId ? "?edit=true" : ""}`).then(
       (data) => {
         setClone(data);
+        setEditOf(editId ? Number(editId) : undefined);
         setCreating(true);
       },
       (e) => setCloneError(e.message),
     );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only when the address changes; setParams is new on every render
   }, [params]);
   const closeForm = () => {
     setCreating(false);
     setClone(undefined);
+    setEditOf(undefined);
   };
   // "Open in form" on an AI assistant card: the New run window opens filled in with its proposal.
   const location = useLocation();
@@ -366,6 +387,7 @@ export function RunsPage({ user }: { user: User }) {
     });
     setFormKey((k) => k + 1);
     setCreating(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per navigation; its state comes with the same key
   }, [location.key]);
   useAiPage("Runs list");
   const planned = useLoad(() => api<PlannedTest[]>("/schedules"), [], 15000);
@@ -403,6 +425,11 @@ export function RunsPage({ user }: { user: User }) {
         />
       ),
     },
+    idColumn<RunRow>({
+      value: (row) => (row.children ? row.children[0].id : row.id),
+      filterText: (row) => idsOf(row).join(" "),
+      render: (row) => (row.children ? `${row.children[0].id}–${row.children[row.children.length - 1].id}` : row.id),
+    }),
     {
       key: "name",
       label: "Run",
@@ -626,7 +653,7 @@ export function RunsPage({ user }: { user: User }) {
             rows={rows}
             columns={columns}
             rowKey={(r) => r.key}
-            defaultSort={{ key: "created_at", desc: true }}
+            defaultSort={{ key: "id", desc: true }}
             storageKey="runs"
             subRows={(r) => r.children}
             onRowClick={(r) => navigate(pageOf(r))}
@@ -641,6 +668,7 @@ export function RunsPage({ user }: { user: User }) {
           onClose={closeForm}
           onPlanned={() => navigate("/planned")}
           clone={clone}
+          editOf={editOf}
           onStarted={(runs) => {
             closeForm();
             // One run or one set: open it (the run page of a set switches between its runs).

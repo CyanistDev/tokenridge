@@ -15,6 +15,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Integer,
+    LargeBinary,
     String,
     Table,
     Text,
@@ -190,6 +191,21 @@ class Agent(Base):
     versions: Mapped[dict] = mapped_column(JSON, default=dict)  # {"guidellm", "aiperf", "agent"} as reported
 
 
+class AuditEvent(Base):
+    """One line of the audit log (audit.py): who did what, to which item, from where. Never a secret."""
+
+    __tablename__ = "audit_events"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    at: Mapped[datetime] = mapped_column(DateTime, default=now, index=True)
+    username: Mapped[str] = mapped_column(String(200), default="")
+    action: Mapped[str] = mapped_column(String(200))  # plain words, e.g. "Edited endpoint"
+    target_kind: Mapped[str] = mapped_column(String(50), default="")
+    target_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    target_name: Mapped[str] = mapped_column(String(300), default="")
+    details: Mapped[dict] = mapped_column(JSON, default=dict)  # e.g. {"role": ["reader", "tester"]}
+    address: Mapped[str] = mapped_column(String(100), default="")
+
+
 class CaCert(Base):
     """CA certificate trusted by the app for all endpoints (Settings page)."""
 
@@ -224,11 +240,28 @@ class PromptSet(Base):
     name: Mapped[str] = mapped_column(String(120), unique=True)
     description: Mapped[str] = mapped_column(Text, default="")
     prompts: Mapped[list] = mapped_column(JSON, default=list)  # the prompt texts, in sending order
+    # Pictures per prompt: a list of picture ids (prompt_images table) for each prompt, [] = none.
+    prompt_images: Mapped[list] = mapped_column(JSON, default=list)
     source: Mapped[str] = mapped_column(String(80), default="")
     locked: Mapped[bool] = mapped_column(Boolean, default=False)
     created_by: Mapped[str] = mapped_column(String(64), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+
+
+class PromptImage(Base):
+    """A picture on prompts (see pictures.py): stored once per content, shared by every set, suite
+    and run that uses it, and deleted by the hourly clean-up once nothing uses it."""
+
+    __tablename__ = "prompt_images"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    sha256: Mapped[str] = mapped_column(String(64), unique=True)
+    media_type: Mapped[str] = mapped_column(String(20))
+    width: Mapped[int] = mapped_column(Integer)
+    height: Mapped[int] = mapped_column(Integer)
+    size: Mapped[int] = mapped_column(Integer)
+    data: Mapped[bytes] = mapped_column(LargeBinary)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
 
 class SystemPrompt(Base):
@@ -297,11 +330,11 @@ class Run(Base):
     created_by: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
     # Runs started together from one endpoint list form a set; group_id is the id of the set's
     # first run. variant = the label of this entry (its name, or one made from its request fields).
     variant: Mapped[str] = mapped_column(String(80), default="")
-    group_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    group_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     # "Pause after": when this run of a set ends, the next run of the set waits (status "paused")
     # until someone presses Continue or the maximum wait (Settings -> Tasks) is over.
     pause_after: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -385,7 +418,7 @@ class RequestResult(Base):
     __tablename__ = "request_results"
     id: Mapped[int] = mapped_column(primary_key=True)
     run_id: Mapped[int] = mapped_column(ForeignKey("runs.id", ondelete="CASCADE"), index=True)
-    stage_id: Mapped[int] = mapped_column(ForeignKey("stages.id", ondelete="CASCADE"))
+    stage_id: Mapped[int] = mapped_column(ForeignKey("stages.id", ondelete="CASCADE"), index=True)
     offset_s: Mapped[float] = mapped_column(Float)  # start time inside the stage
     ok: Mapped[bool] = mapped_column(Boolean)
     status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -404,7 +437,7 @@ class MetricSample(Base):
     __tablename__ = "metric_samples"
     id: Mapped[int] = mapped_column(primary_key=True)
     run_id: Mapped[int] = mapped_column(ForeignKey("runs.id", ondelete="CASCADE"), index=True)
-    stage_id: Mapped[int] = mapped_column(ForeignKey("stages.id", ondelete="CASCADE"))
+    stage_id: Mapped[int] = mapped_column(ForeignKey("stages.id", ondelete="CASCADE"), index=True)
     t: Mapped[float] = mapped_column(Float)  # seconds since run start
     data: Mapped[dict] = mapped_column(JSON)
 
@@ -478,8 +511,8 @@ MIGRATIONS = Path(__file__).parent / "migrations"
 
 
 def migration_versions(connection) -> tuple[str | None, str]:
-    """(the database's version, the newest version this app has). Since 2026-11-30 a database version is
-    the app version whose update made it (0.1.13); 0001-0007 are the numbered ones from before."""
+    """(the database's version, the newest version this app has). One update per public release:
+    0002 = public 0.1.0, 0.1.13 = public 0.2.0, later ones named after their public release."""
     from alembic.runtime.migration import MigrationContext
     from alembic.script import ScriptDirectory
 
@@ -521,8 +554,9 @@ def upgrade_schema() -> None:
 
     1. A database with tables and a pending update (SQLite): a copy is made first (backup.py). If the
        copy cannot be made, the update does not start and the app stops.
-    2. create_all() creates tables that do not exist yet (a new database is then complete).
-    3. Alembic runs the migrations in `app/migrations/versions/` that this database has not had
+    2. create_all() creates tables that do not exist yet. A new database is then complete and is only
+       marked as the newest version (no migration runs).
+    3. Otherwise Alembic runs the migrations in `app/migrations/versions/` that this database has not had
        yet (it remembers them in the table `alembic_version`). A change to an existing table is
        a new migration file there (the command that makes one is in `app/migrations/alembic.ini`).
     4. A failed update: PostgreSQL rolls it back; SQLite gets its copy back (its table changes are
@@ -568,7 +602,12 @@ def upgrade_schema() -> None:
             try:
                 with connection.begin():
                     config.attributes["connection"] = connection
-                    command.upgrade(config, "head")
+                    if has_tables:
+                        command.upgrade(config, "head")
+                    else:
+                        # A new database: create_all() made it as the newest version, so it is only marked
+                        # as up to date; replaying every old update one by one would only make start-up slow.
+                        command.stamp(config, "head")
             finally:
                 set_foreign_keys(connection, True)
     except Exception as exc:

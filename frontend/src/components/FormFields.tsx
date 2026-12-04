@@ -56,6 +56,7 @@ export function NumberInput({
   // A new value from outside (loaded, saved, reset) replaces the text unless it already shows it.
   useEffect(() => {
     if (text.trim() === "" || Number(text) !== value) setText(String(value));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only a new value from outside; with text the box would refill while it is being typed in
   }, [value]);
   return (
     <input

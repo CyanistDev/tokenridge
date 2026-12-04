@@ -39,7 +39,7 @@
   --accent: #0b7f95;
   --accent-ink: #ffffff;
   --accent-soft: rgba(11, 127, 149, 0.1);
-  --good: #0ca30c;
+  --good: #0a7d0a; /* 5.2:1 on cards (WCAG AA) */
   --warning: #fab219;
   --warning-ink: #7a4d00;
   --critical: #d03b3b;
@@ -57,6 +57,7 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
+    --good: #0ca30c; /* the light theme's darker green would be too dark here */
     --page: #0b0d10;
     --surface: #15181d;
     --surface-2: #1e2229;
@@ -89,6 +90,7 @@
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
+  --good: #0ca30c;
   --page: #0b0d10;
   --surface: #15181d;
   --surface-2: #1e2229;

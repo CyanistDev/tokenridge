@@ -13,7 +13,7 @@ from croniter import croniter
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import settings_store, storage, tool_access
+from . import audit, pictures, settings_store, storage, tool_access
 from .db import Agent, Endpoint, PromptSet, Run, Schedule, SessionLocal, Suite, SystemPrompt, now
 
 log = logging.getLogger("tokenridge.scheduling")
@@ -25,16 +25,28 @@ REPEATS = ("once", "hourly", "daily", "weekly", "custom")
 def resolve_prompts(db: Session, config: dict) -> dict:
     """The texts a suite sends, as they are now, so a run keeps its own copy:
     - prompt sets: every prompt of each set, set by set, in config["prompts"], in the order the suite
-      lists the sets;
+      lists the sets, and their pictures in config["prompt_images"] (one list of picture ids per prompt;
+      left out when no prompt has one, so text-only configs stay as they were);
     - a saved system prompt: its text in config["system_prompt"] and its name in
       config["system_prompt_name"]; "none" sends no system prompt."""
     config = resolve_system_prompt(db, config)
     if config.get("prompt_source") != "saved":
-        return config
+        return {key: value for key, value in config.items() if key != "prompt_images"}  # own prompts: text only
     ids = config.get("prompt_set_ids") or []
-    by_id = {s.id: s.prompts for s in db.scalars(select(PromptSet).where(PromptSet.id.in_(ids)))}
-    texts = [text for i in ids if i in by_id for text in by_id[i]]
+    sets = {s.id: s for s in db.scalars(select(PromptSet).where(PromptSet.id.in_(ids)))}
+    chosen = [sets[i] for i in ids if i in sets]
+    texts = [text for s in chosen for text in s.prompts]
+    pictures = [picture_ids for s in chosen for picture_ids in pictures_per_prompt(s)]
+    config = {key: value for key, value in config.items() if key != "prompt_images"}
+    if any(pictures):
+        config["prompt_images"] = pictures
     return {**config, "prompts": texts}
+
+
+def pictures_per_prompt(prompt_set: PromptSet) -> list[list[int]]:
+    """The picture ids of each prompt of a set ([] for a prompt without pictures)."""
+    saved = prompt_set.prompt_images or []
+    return [list(saved[i]) if i < len(saved) and saved[i] else [] for i in range(len(prompt_set.prompts))]
 
 
 def system_prompt_source_of(config: dict) -> str:
@@ -119,6 +131,8 @@ def make_runs(
     config = resolve_prompts(db, suite.config)
     if not config["prompts"]:
         raise ValueError(f"Suite '{suite.name}' has no prompts (its saved prompts were deleted)")
+    if config.get("prompt_images") and config.get("api_mode", "chat") != "chat":
+        raise ValueError(f"Suite '{suite.name}' sends completions requests, but its prompts now have pictures")
     several_endpoints = len({entry["endpoint"].id for entry in entries}) > 1
     runs = []
     for entry in entries:
@@ -257,7 +271,29 @@ def skip_missed_schedule(db: Session, schedule: Schedule) -> None:
     log.info("planned test %s skipped (missed while the app was off)", schedule.id)
 
 
+def still_waiting(db: Session, schedule: Schedule) -> list[int]:
+    """Runs from this repeating test's last start that have not started yet (for example, its agent is
+    offline). A new start then waits, so the runs do not pile up (review of 2026-11-29)."""
+    if schedule.repeat == "once" or not schedule.last_run_ids:
+        return []
+    waiting = select(Run.id).where(Run.id.in_(schedule.last_run_ids), Run.status == "queued")
+    return list(db.scalars(waiting))
+
+
+def skip_while_waiting(db: Session, schedule: Schedule, waiting: list[int]) -> None:
+    schedule.last_error = (
+        "Skipped: its runs from the last start (" + ", ".join(f"#{i}" for i in waiting) + ") have not started yet"
+    )
+    schedule.run_at = next_time(schedule_cron(schedule), now())
+    db.commit()
+    log.info("planned test %s skipped: runs %s still waiting", schedule.id, waiting)
+
+
 def fire_schedule(db: Session, schedule: Schedule) -> None:
+    waiting = still_waiting(db, schedule)
+    if waiting:
+        skip_while_waiting(db, schedule, waiting)
+        return
     started_ids = []
     try:
         started_ids = start_schedule_runs(db, schedule)
@@ -275,6 +311,16 @@ def fire_schedule(db: Session, schedule: Schedule) -> None:
         schedule.run_at = next_time(schedule_cron(schedule), now())
     db.commit()
     log.info("planned test %s fired: runs %s %s", schedule.id, started_ids, schedule.last_error)
+    if started_ids:  # after the commit: SQLite allows one writer at a time
+        audit.record(
+            audit.PLANNED_TEST_USER,
+            "Started planned test",
+            "planned test",
+            schedule.id,
+            schedule.name,
+            {"runs": started_ids},
+            category="changes",
+        )
 
 
 def start_schedule_runs(db: Session, schedule: Schedule) -> list[int]:
@@ -303,12 +349,25 @@ def start_schedule_runs(db: Session, schedule: Schedule) -> list[int]:
 
 
 def clean_old_details() -> None:
-    """Delete old per-request details, as set in Settings -> Storage."""
+    """Delete old per-request details, as set in Settings -> Storage, and pictures nothing uses."""
     with SessionLocal() as db:
-        days = settings_store.get_setting(db, "storage")["keep_details_days"]
-        deleted = storage.delete_old_details(db, days, now())
+        keep_details_days = settings_store.get_setting(db, "storage")["keep_details_days"]
+        keep_audit_days = settings_store.get_setting(db, "audit")["keep_days"]
+        deleted = storage.delete_old_details(db, keep_details_days, now())
     if deleted["runs"]:
         log.info("storage clean-up: %s", deleted)
+        audit.record(
+            audit.STORAGE_USER,
+            "Deleted request details of old runs",
+            details={"runs": deleted["runs"]},
+            category="changes",
+        )
+    audit.delete_older_than(keep_audit_days)
+    with SessionLocal() as db:
+        removed = pictures.remove_unused(db)
+        db.commit()
+    if removed:
+        log.info("storage clean-up: %s unused pictures removed", removed)
 
 
 async def scheduler_loop() -> None:

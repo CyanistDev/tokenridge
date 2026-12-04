@@ -51,6 +51,20 @@ export type Column<T> = {
   pick?: "shown" | "hidden";
 };
 
+/** The small ID column, first in lists of numbered items and their default sort. `options` changes what a row
+ * shows. */
+export function idColumn<T extends { id: number }>(options: Partial<Column<T>> = {}): Column<T> {
+  return {
+    key: "id",
+    label: "ID",
+    num: true,
+    className: "id-col",
+    value: (row) => row.id,
+    render: (row) => row.id,
+    ...options,
+  };
+}
+
 /**
  * Table where every column can be sorted (click the header; again to reverse) and
  * filtered (box under the header, "contains", not case sensitive).
@@ -184,6 +198,7 @@ function useShownColumns<T>(columns: Column<T>[], storageKey: string | undefined
   };
   // The same array until the columns or the choices change: a new one on every render makes TanStack
   // rebuild its rows and reset the opened rows, which renders the table again, without end.
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- isShown is new on every render; with it the array changes each time and the table renders without end
   const shown = useMemo(() => columns.filter(isShown), [columns, choices]);
   return { shown, isShown, setShown };
 }
@@ -471,7 +486,8 @@ export function DataTable<T>({
   rows: T[];
   columns: Column<T>[];
   rowKey: (row: T) => string | number;
-  defaultSort: { key: string; desc: boolean };
+  /** Left out: the rows keep the order they come in (the server's) until a column is clicked. */
+  defaultSort?: { key: string; desc: boolean };
   onRowClick?: (row: T) => void;
   empty?: ReactNode;
   /** Extra class on the <table>, e.g. "live" for steady number columns. */
@@ -495,7 +511,7 @@ export function DataTable<T>({
   const tableRef = useRef<HTMLTableElement>(null);
   const headerKeys = [...(subRows ? ["expand"] : []), ...(selection ? ["select"] : []), ...columns.map((c) => c.key)];
   const widths = useColumnWidths(headerKeys, tableRef);
-  const [sort, setSort] = useState(defaultSort);
+  const [sort, setSort] = useState(defaultSort ?? { key: "", desc: false });
   const [filters, setFilters] = useState<Record<string, string>>({});
   const paging = usePaging(storageKey, sizes); // page size remembered per list in this browser
   const setPage = paging.setPage;
@@ -529,8 +545,10 @@ export function DataTable<T>({
         enableSorting: !column.noSort,
         filterFn: (row, _id, wanted: string) => textOf(column, row.original).includes(wanted.trim().toLowerCase()),
       })),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- textOf only reads the column and the row; with it the columns are rebuilt on every render and TanStack resets
     [columns],
   );
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- a new id map for every new rows list, on purpose
   const keyOf = useMemo(() => new Map<string, string | number>(), [rows]); // TanStack id -> our row key
   // The table state, kept as the same objects while nothing changes, so TanStack can reuse its
   // sorted, filtered and selected rows instead of working them out again on every render.

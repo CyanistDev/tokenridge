@@ -22,3 +22,8 @@ export const ENGINE_LABELS: Record<string, string> = {
 };
 
 export const PROMPT_MAX = 1_000_000;
+
+/** Pictures on a prompt (image prompt sets): at most this many, each up to PICTURE_MAX_MB (pictures.py). */
+export const PICTURES_PER_PROMPT = 4;
+export const PICTURE_MAX_MB = 10;
+export const PICTURE_TYPES = "image/jpeg,image/png,image/webp";

@@ -65,7 +65,7 @@ def _encryption_key() -> tuple[str, bool]:
 
 # Release builds pass the public version number (Docker build argument APP_VERSION); development
 # builds show the internal one, the same as frontend/package.json.
-APP_VERSION = os.getenv("APP_VERSION", "").strip() or "0.2.0"
+APP_VERSION = os.getenv("APP_VERSION", "").strip() or "0.3.0"
 DATABASE_URL = _database_url()
 ENCRYPTION_KEY, ENCRYPTION_KEY_FROM_ENV = _encryption_key()
 SECRET_KEY = _secret_key()

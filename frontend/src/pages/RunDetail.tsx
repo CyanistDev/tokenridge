@@ -82,6 +82,10 @@ const WAITING_GOAL = "Lower is better for Waiting.";
 
 const CACHE_HIT_INFO =
   'Share of the prompt tokens the server found in its prefix cache during each level, so it did not have to read them again.\nNeeds: the server metrics "Prefix cache lookups" and "Prefix cache hits".\nWith Avoid prefix-cache hits on: it should stay low (a shared system prompt may still be cached).';
+const WARM_HIT_INFO =
+  "Share of the prompt tokens found in the prefix cache during the warm repetitions (2 and later), averaged. Close to 100% means the cache held this count.";
+const TOTAL_TOKENS_INFO =
+  "Prompt and output tokens per second, added up over all requests running together. Higher is better.";
 
 type StatValue = { mean: number; std: number; min: number; max: number; n: number };
 
@@ -274,7 +278,7 @@ function ColdWarmView({ run, levels, stages }: { run: Run; levels: Level[]; stag
         {hasHits && (
           <Tile
             info={HELD_INFO}
-            label="Cache held up to"
+            label={`Cache held up to (≥ ${HELD_SHARE * 100}% warm hits)`}
             value={held.length ? fmt(held[held.length - 1].count, 0) : "–"}
             unit={held.length ? "unique prompts" : undefined}
             sub={
@@ -356,7 +360,12 @@ function ColdWarmView({ run, levels, stages }: { run: Run; levels: Level[]; stag
                     <Info text={CACHE_HIT_INFO} />
                   </th>
                 )}
-                {hasHits && <th className="num">Warm hits</th>}
+                {hasHits && (
+                  <th className="num">
+                    Warm hits
+                    <Info text={WARM_HIT_INFO} />
+                  </th>
+                )}
               </tr>
             </thead>
             <tbody>
@@ -599,7 +608,12 @@ function meanWithSpread(level: Level, key: string, decimals = 1) {
   return (
     <>
       {fmt(stat.mean, decimals)}
-      {stat.n > 1 && <span className="pm"> ± {fmt(stat.std, decimals)}</span>}
+      {stat.n > 1 && (
+        <>
+          {" "}
+          <span className="pm">± {fmt(stat.std, decimals)}</span>
+        </>
+      )}
     </>
   );
 }
@@ -684,6 +698,7 @@ const isSet = (run: Run) => (run.group?.length ?? 0) > 1;
 /** What the buttons at the top of the page do (for the whole test). */
 type RunActions = {
   startSaved: () => void;
+  editSaved: () => void;
   runAgain: () => void;
   clone: () => void;
   rename: () => void;
@@ -770,6 +785,7 @@ export function RunDetailPage({ user }: { user: User }) {
   const continueRun = (runId: number | string) => change(`/runs/${runId}/continue`, "POST");
   const actions: RunActions = {
     startSaved: () => change(`/runs/${id}/start`, "POST"), // a run saved for later (or its whole set) goes in the queue
+    editSaved: () => navigate(`/runs?edit=${run.id}`),
     runAgain,
     clone: () => navigate(`/runs?clone=${run.id}`),
     rename,
@@ -860,6 +876,8 @@ function RunHeader({
   const notes = testNotes(run);
   const paused = set ? run.group!.find((member) => member.status === "paused") : run;
   const tester = can(user, "tester");
+  // A run saved for later is edited by the tester who made it, or by an admin.
+  const mayEditSaved = saved && (can(user, "admin") || (tester && run.created_by === user.username));
   const exportUrl = (query: string) => `/api/runs/${run.id}/export?${query}${set ? "&whole_test=true" : ""}`;
   // A file of a set has data when any of its runs has.
   const noServer = !set
@@ -894,6 +912,11 @@ function RunHeader({
         </div>
         <div className="row">
           {tester && saved && <Button onClick={actions.startSaved}>Run now</Button>}
+          {mayEditSaved && (
+            <Button variant="outline" onClick={actions.editSaved}>
+              Edit
+            </Button>
+          )}
           {tester && !goingOn && !saved && (
             <Button
               variant="outline"
@@ -1442,7 +1465,10 @@ function RequestResults({
                   Stream tok/s
                   <Info text={EXPLAIN.stream} />
                 </th>
-                <th className="num">Total tok/s</th>
+                <th className="num">
+                  Total tok/s
+                  <Info text={TOTAL_TOKENS_INFO} />
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -1824,6 +1850,7 @@ function ReproduceSection({ run }: { run: Run }) {
               repetitions={run.config?.repetitions ?? 1}
               initialLevel={reproduce.level ?? reproduce.concurrency}
               levelLabel={cacheTest ? "Unique prompts" : "Level"}
+              pictures={Boolean(run.config?.prompt_images?.length)}
               onDownload={downloadPrompts}
             />
           ) : (

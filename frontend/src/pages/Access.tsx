@@ -16,7 +16,6 @@ import {
   DataTable,
   ErrorBox,
   Field,
-  HoverTip,
   Info,
   Modal,
   SearchSelect,
@@ -126,14 +125,37 @@ function NewUserForm({ onClose, onSaved }: { onClose: () => void; onSaved: () =>
   );
 }
 
+/** The groups the SSO provider sent at the user's last sign-in; a scroll box, as there can be many. */
+function SsoGroupList({ names }: { names: string[] }) {
+  return (
+    <div className="stack-tight">
+      <span className="field-label">
+        <b>SSO groups</b> <span className="muted small ml-6">({names.length}, from the last sign-in)</span>{" "}
+        <Info text="The groups the SSO provider sent when this user last signed in. With group sync on, the user is in exactly the app groups linked to these." />
+      </span>
+      {names.length ? (
+        <ul className="sso-group-list">
+          {names.map((name) => (
+            <li key={name}>{name}</li>
+          ))}
+        </ul>
+      ) : (
+        <span className="muted">none</span>
+      )}
+    </div>
+  );
+}
+
 function UserGroupsForm({
   account,
   groups,
+  synced,
   onClose,
   onSaved,
 }: {
   account: Account;
   groups: Group[];
+  synced: boolean; // SSO group sync decides this user's groups: shown, not changed
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -154,10 +176,18 @@ function UserGroupsForm({
     <Modal title={`Groups of ${account.username}`} onClose={onClose}>
       <form className="stack" onSubmit={submit}>
         <ErrorBox error={action.error} />
+        {synced && (
+          <div className="alert info">SSO group sync decides this user's groups, so they can't be changed here.</div>
+        )}
         {groups.length === 0 && <div className="muted">There are no groups yet. Create one under Groups.</div>}
         {groups.map((g) => (
           <label key={g.id} className="check">
-            <input type="checkbox" checked={chosen.has(g.id)} onChange={(e) => toggle(g.id, e.target.checked)} />
+            <input
+              type="checkbox"
+              checked={chosen.has(g.id)}
+              disabled={synced}
+              onChange={(e) => toggle(g.id, e.target.checked)}
+            />
             <b>{g.name}</b>{" "}
             <span className="muted small">
               · {g.role}
@@ -165,11 +195,12 @@ function UserGroupsForm({
             </span>
           </label>
         ))}
+        {account.source === "sso" && <SsoGroupList names={account.sso_groups} />}
         <div className="modal-foot">
           <Button variant="outline" type="button" onClick={onClose}>
-            Cancel
+            {synced ? "Close" : "Cancel"}
           </Button>
-          <Button>Save</Button>
+          {!synced && <Button>Save</Button>}
         </div>
       </form>
     </Modal>
@@ -487,16 +518,7 @@ export function AccessPage({ me }: { me: User }) {
       value: (u) => u.groups.map((g) => g.name).join(", ") || null,
       wrap: true,
       filterText: (u) => `${u.groups.map((g) => g.name).join(" ")} ${u.sso_groups.join(" ")}`,
-      render: (u) => (
-        <>
-          {u.groups.map((g) => g.name).join(", ") || <span className="muted">none</span>}
-          {u.source === "sso" && u.sso_groups.length > 0 && (
-            <div className="muted small" title="Groups the SSO provider sent at the last sign-in">
-              SSO: {u.sso_groups.join(", ")}
-            </div>
-          )}
-        </>
-      ),
+      render: (u) => u.groups.map((g) => g.name).join(", ") || <span className="muted">none</span>,
     },
     {
       key: "effective_role",
@@ -525,17 +547,9 @@ export function AccessPage({ me }: { me: User }) {
       noSort: true,
       render: (u) => (
         <div className="row justify-end">
-          {u.source === "sso" && syncOn ? (
-            <HoverTip text="This user's groups come from SSO group sync" className="inline-flex">
-              <Button variant="outline" disabled>
-                Groups (synced)
-              </Button>
-            </HoverTip>
-          ) : (
-            <Button variant="outline" onClick={() => setEditingGroups(u)}>
-              Groups
-            </Button>
-          )}
+          <Button variant="outline" onClick={() => setEditingGroups(u)}>
+            {u.source === "sso" && syncOn ? "Groups (synced)" : "Groups"}
+          </Button>
           {u.source === "local" && (
             <Button variant="outline" onClick={() => changePassword(u)}>
               Password
@@ -619,7 +633,8 @@ export function AccessPage({ me }: { me: User }) {
           <h1>Access</h1>
           <div className="muted">
             Who can sign in and what they may do. A user's effective role is the highest of their direct role and the
-            roles of their groups. SSO sign-in is set up under <Link to="/settings#sso">Settings → SSO sign-in</Link>.
+            roles of their groups. SSO sign-in is set up under{" "}
+            <Link to="/settings#sso">Settings → SSO (OpenID Connect)</Link>.
           </div>
         </div>
       </div>
@@ -696,6 +711,7 @@ export function AccessPage({ me }: { me: User }) {
         <UserGroupsForm
           account={editingGroups}
           groups={groups.data}
+          synced={editingGroups.source === "sso" && syncOn}
           onClose={() => setEditingGroups(null)}
           onSaved={() => {
             setEditingGroups(null);

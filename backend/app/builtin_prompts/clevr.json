@@ -1,0 +1,149 @@
+[
+ {
+  "name": "CLEVR 0 · count",
+  "text": "How many matte things have the same size as the green shiny block? Answer briefly.",
+  "description": "",
+  "pictures": [
+   "clevr/CLEVR_val_003504.jpg"
+  ]
+ },
+ {
+  "name": "CLEVR 1 · exist",
+  "text": "Is there a small red block made of the same material as the big purple sphere? Answer briefly.",
+  "description": "",
+  "pictures": [
+   "clevr/CLEVR_val_001045.jpg"
+  ]
+ },
+ {
+  "name": "CLEVR 2 · query color",
+  "text": "What is the color of the cylinder that is the same size as the purple metallic thing? Answer briefly.",
+  "description": "",
+  "pictures": [
+   "clevr/CLEVR_val_003169.jpg"
+  ]
+ },
+ {
+  "name": "CLEVR 3 · query shape",
+  "text": "There is a green thing that is the same size as the green metal ball; what shape is it? Answer briefly.",
+  "description": "",
+  "pictures": [
+   "clevr/CLEVR_val_005675.jpg"
+  ]
+ },
+ {
+  "name": "CLEVR 4 · query material",
+  "text": "What is the sphere that is right of the small purple object made of? Answer briefly.",
+  "description": "",
+  "pictures": [
+   "clevr/CLEVR_val_005033.jpg"
+  ]
+ },
+ {
+  "name": "CLEVR 5 · query size",
+  "text": "What is the size of the ball that is on the left side of the blue thing on the right side of the small matte cylinder that is in front of the small blue rubber thing? Answer briefly.",
+  "description": "",
+  "pictures": [
+   "clevr/CLEVR_val_005658.jpg"
+  ]
+ },
+ {
+  "name": "CLEVR 6 · equal integer",
+  "text": "Is the number of things in front of the shiny thing the same as the number of matte cylinders? Answer briefly.",
+  "description": "",
+  "pictures": [
+   "clevr/CLEVR_val_001532.jpg"
+  ]
+ },
+ {
+  "name": "CLEVR 7 · greater than",
+  "text": "Are there more red rubber objects than small green cylinders? Answer briefly.",
+  "description": "",
+  "pictures": [
+   "clevr/CLEVR_val_013422.jpg"
+  ]
+ },
+ {
+  "name": "CLEVR 8 · less than",
+  "text": "Are there fewer cylinders that are behind the tiny brown rubber ball than big cyan blocks? Answer briefly.",
+  "description": "",
+  "pictures": [
+   "clevr/CLEVR_val_008546.jpg"
+  ]
+ },
+ {
+  "name": "CLEVR 9 · equal color",
+  "text": "Is the metallic sphere the same color as the large metallic cylinder? Answer briefly.",
+  "description": "",
+  "pictures": [
+   "clevr/CLEVR_val_002318.jpg"
+  ]
+ },
+ {
+  "name": "CLEVR 10 · equal shape",
+  "text": "Is the shape of the brown object the same as the blue thing in front of the blue ball? Answer briefly.",
+  "description": "",
+  "pictures": [
+   "clevr/CLEVR_val_001704.jpg"
+  ]
+ },
+ {
+  "name": "CLEVR 11 · equal material",
+  "text": "Is the material of the small purple object that is right of the brown matte cylinder the same as the purple sphere? Answer briefly.",
+  "description": "",
+  "pictures": [
+   "clevr/CLEVR_val_011459.jpg"
+  ]
+ },
+ {
+  "name": "CLEVR 12 · equal size",
+  "text": "Does the cyan rubber cube have the same size as the yellow thing? Answer briefly.",
+  "description": "",
+  "pictures": [
+   "clevr/CLEVR_val_009809.jpg"
+  ]
+ },
+ {
+  "name": "CLEVR 13 · count",
+  "text": "What number of other things are the same color as the block? Answer briefly.",
+  "description": "",
+  "pictures": [
+   "clevr/CLEVR_val_011819.jpg"
+  ]
+ },
+ {
+  "name": "CLEVR 14 · exist",
+  "text": "Are there any other things that have the same material as the big gray block? Answer briefly.",
+  "description": "",
+  "pictures": [
+   "clevr/CLEVR_val_010800.jpg"
+  ]
+ },
+ {
+  "name": "CLEVR pair 0",
+  "text": "Here are two scenes. Which one has more objects, the first or the second? Count them in each.",
+  "description": "",
+  "pictures": [
+   "clevr/CLEVR_val_011316.jpg",
+   "clevr/CLEVR_val_012154.jpg"
+  ]
+ },
+ {
+  "name": "CLEVR pair 1",
+  "text": "Compare the two scenes: name one object that is in the first scene but not in the second.",
+  "description": "",
+  "pictures": [
+   "clevr/CLEVR_val_011166.jpg",
+   "clevr/CLEVR_val_002468.jpg"
+  ]
+ },
+ {
+  "name": "CLEVR pair 2",
+  "text": "Look at both scenes. Which scene has more metal objects? Answer first or second and say why.",
+  "description": "",
+  "pictures": [
+   "clevr/CLEVR_val_012300.jpg",
+   "clevr/CLEVR_val_006939.jpg"
+  ]
+ }
+]

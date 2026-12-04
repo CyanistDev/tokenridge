@@ -32,7 +32,7 @@ from fastapi import Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import sso
+from . import audit, sso
 from .config import INITIAL_ADMIN_PASSWORD, INITIAL_ADMIN_USERNAME
 from .db import SessionDep, SessionLocal, User, new_session_key
 
@@ -174,6 +174,8 @@ def check_basic(request: Request, db: Session) -> User | None:
     if verify_password(creds[1], user.password_hash if known else UNKNOWN_USER_HASH) and known:
         return user
     _remember_failure(username, address)
+    # Not the typed name: people sometimes type their password into the username box.
+    audit.record("", "Sign-in failed: wrong username or password", address=address, category="failed_sign_ins")
     return None
 
 
@@ -189,10 +191,12 @@ def current_user(request: Request, db: SessionDep) -> User:
             and hmac.compare_digest(str(request.session.get("pw") or ""), token)
             and (user.source == "local" or sso.load_settings(db)["enabled"])
         ):
+            audit.signed_in_as(user.username)
             return user
     # 2. Basic auth header (scripts, curl).
     user = check_basic(request, db)
     if user:
+        audit.signed_in_as(user.username)
         return user
     # No WWW-Authenticate header on purpose: it would make the browser show
     # its own popup instead of our login page.

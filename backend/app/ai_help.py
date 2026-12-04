@@ -174,12 +174,13 @@ How many requests each concurrency level sends (load_mode):
 - "prompts": each prompt once.
 - "per_stream": each prompt once per concurrent request (prompts x concurrency).
 - "requests": a fixed number. requests_factor x the concurrency (at least requests_min), or requests_per_level when the factor is empty (Custom).
-- "duration": for a fixed time (duration_seconds); duration_end "finish" lets running requests finish, "cancel" drops them (GuideLLM always cancels).
+- "duration" (default for new suites): for a fixed time (duration_seconds, default 120); duration_end "finish" lets running requests finish, "cancel" drops them (GuideLLM always cancels).
 Other: repetitions (each level is run this many times; 3 is a good default), warmup_requests (sent before measuring, not counted), cooldown_s (pause between stages), request_timeout_s.""",
     "suite_settings": """Suite config fields (POST /suites body: name, description, config):
 - engine: "guidellm" or "aiperf". GuideLLM: options under guidellm (warmup_fraction, cooldown_fraction: share of each stage left out of the statistics, 0-0.5; http2). AIPerf (NVIDIA): options under aiperf (request_rate 0 = no limit, arrival_pattern constant|poisson, workers_max 0 = auto, use_server_token_count, tokenizer).
 - api_mode: "chat" (/chat/completions) or "completions" (/completions).
 - Prompts: prompt_source "custom" with prompts (list of texts) or "saved" with prompt_set_ids (prompt sets, in order).
+- Pictures: a prompt set whose list entry has pictures > 0 sends pictures with its prompts (up to 4 per prompt, added by people on the Prompt sets tab; the assistant cannot add pictures). Such a suite needs api_mode "chat" and an endpoint with a vision model; with unique_prompts on, every request also gets its own copy of each picture (one pixel changed) so the server cannot reuse a picture it has read.
 - System prompt (optional, chat only; sent before every prompt without the random tag, so it can be cached): system_prompt_source "none" (default), "saved" with system_prompt_id (from list_items kind system_prompts; built-in "Helpful assistant"), or "custom" with system_prompt (the text).
 - max_tokens (1-32768, output length per request; longer answers = longer latency), temperature (0-2; 0 = repeatable).
 - Load: load_type, concurrency_levels (1-10000, up to 20 levels), load_mode, requests_per_level, requests_factor, requests_min, duration_seconds, duration_end, cache_counts, cache_concurrency (see topic "load").

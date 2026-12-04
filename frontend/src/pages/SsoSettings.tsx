@@ -1,4 +1,4 @@
-// Settings -> SSO sign-in: OpenID Connect settings. Environment variables win over this page.
+// Settings -> SSO (OpenID Connect): the OpenID Connect settings. Environment variables win over this page.
 import { FormEvent, useState } from "react";
 import { api } from "../api";
 import { ErrorBox, Field, Info, useAction, useLoad } from "../components";

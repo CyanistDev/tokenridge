@@ -758,6 +758,11 @@ td {
 .grid-2 > .span-row {
   grid-column: 1 / -1;
 }
+/* Compare, 5-7 levels: cards at least 600px wide, so their number table fits: two per row at 1920 and 2560,
+   one at 1280. */
+.grid-2.compare-wide {
+  grid-template-columns: repeat(auto-fit, minmax(min(600px, 100%), 1fr));
+}
 .grid-3 {
   display: grid;
   gap: 12px;
@@ -786,6 +791,14 @@ details.group .table-wrap {
   color: var(--muted);
   font-weight: 400;
   font-size: 0.857rem;
+}
+/* A value with its "± variation" may put the variation on a second line, so a narrow table (charts side by
+   side at 2K, small screens) does not have to scroll; the number and the variation never break inside. */
+td.num:has(.pm) {
+  white-space: normal;
+}
+td.num .pm {
+  white-space: nowrap;
 }
 img.brand-mark {
   background: none;
@@ -1237,6 +1250,15 @@ th.min-num {
 }
 .suite-summary li {
   margin: 1px 0;
+}
+.per-level-box {
+  width: fit-content;
+  max-width: 100%;
+}
+.per-level-total {
+  font-size: 0.857rem;
+  font-weight: 600;
+  white-space: nowrap;
 }
 .per-level-scroll {
   overflow-x: auto;
@@ -1739,13 +1761,146 @@ th.min-num {
   max-height: 55vh;
   overflow: auto;
   padding-right: 4px;
+  border-radius: var(--radius-md);
+  outline: 2px dashed transparent;
 }
+/* One prompt, compact: its text (2 lines, can be dragged taller) with small icon buttons on the right (add
+   pictures, remove), then a line with its number and size and its pictures as small chips. Lit up while
+   pictures are dragged over it (they are added to it on drop). */
 .set-prompt {
   display: grid;
-  gap: 4px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 6px;
+  padding: 6px 6px 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  outline: 2px dashed transparent;
+  outline-offset: -2px;
+}
+.set-prompt.drop-over {
+  outline-color: var(--accent);
+  background: var(--accent-soft);
 }
 .set-prompt .prompt-text {
-  min-height: 5rem;
+  grid-column: 1;
+  min-height: 3.4rem;
+  background: var(--surface);
+}
+.set-prompt-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.set-prompt .prompt-tool {
+  color: var(--muted);
+}
+.set-prompt .prompt-tool:hover:not(:disabled) {
+  color: var(--accent);
+}
+.set-prompt .prompt-tool.danger:hover:not(:disabled) {
+  color: var(--critical);
+}
+.set-prompt .prompt-tool.busy {
+  cursor: progress;
+}
+.set-prompt-foot {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+}
+.drop-note {
+  color: var(--accent);
+  font-weight: 600;
+}
+/* Files dragged over the window (not over a prompt): the prompt list gets a dashed edge. */
+.window-drop-over .set-prompts {
+  outline-color: var(--accent);
+}
+/* Pictures on a prompt: chips with a 22px preview, "Picture N  W×H · size" and a small remove cross. */
+.prompt-pictures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.picture-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px 2px 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: 0.786rem;
+  color: var(--muted);
+  white-space: nowrap;
+  transition: border-color 0.15s;
+}
+.picture-chip:hover {
+  border-color: var(--accent);
+}
+.picture-chip a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: inherit;
+  text-decoration: none;
+}
+.picture-chip b {
+  color: var(--text);
+  font-weight: 600;
+}
+.picture-chip img {
+  display: block;
+  width: 22px;
+  height: 22px;
+  object-fit: cover;
+  border-radius: 3px;
+  background: var(--page);
+}
+.picture-remove {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition:
+    background 0.15s,
+    color 0.15s;
+}
+.picture-remove:hover,
+.picture-remove:focus-visible {
+  background: var(--critical);
+  color: #ffffff;
+}
+.picture-remove svg {
+  width: 12px;
+  height: 12px;
+}
+/* Icon before a prompt set's name (list and set picker): text only (muted) or text and pictures (accent). */
+.set-kind-icon {
+  display: inline-flex;
+  vertical-align: -2px;
+  margin-right: 6px;
+  color: var(--muted);
+}
+.set-kind-icon.pictures {
+  color: var(--accent);
+}
+.pick-icon-label {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
 }
 
 /* Lists of ids as links (Prompt sets -> Used by): the name shows on hover. */
@@ -1761,6 +1916,17 @@ th.min-num {
   max-height: 60px;
   overflow: hidden;
   max-width: 380px;
+}
+/* A user's SSO groups in their Groups window: there can be hundreds, so a box that scrolls. */
+.sso-group-list {
+  max-height: 12rem;
+  overflow-y: auto;
+  margin: 0;
+  padding: 6px 10px 6px 1.6rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 .used-by {
   display: flex;
@@ -2853,4 +3019,38 @@ button.modal-close:hover {
 }
 .overview-title {
   font-size: 1.071rem;
+}
+
+/* Audit log: an item as JSON before and after, with the changed fields marked. */
+pre.code.json-view {
+  max-height: 60vh;
+}
+.json-changed {
+  display: block;
+  margin: 0 -12px;
+  padding: 0 12px;
+  background: var(--accent-soft);
+  color: inherit;
+}
+.json-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.json-pair > div {
+  min-width: 0;
+}
+
+/* The small ID column first in numbered lists (Runs, Test suites, Prompt sets, System prompts): as narrow as
+   its numbers. */
+th.id-col,
+td.id-col {
+  width: 1%;
+  padding-left: 8px;
+  padding-right: 8px;
+  white-space: nowrap;
+}
+.filter-row th.id-col input {
+  width: 3.75rem;
+  min-width: 0;
 }

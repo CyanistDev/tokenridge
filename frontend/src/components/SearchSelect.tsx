@@ -1,4 +1,5 @@
 // The app's one dropdown (react-select).
+import { ReactNode } from "react";
 import Select, { createFilter } from "react-select";
 
 /** One choice of a SearchSelect: its value, the text shown and searched, an optional second line. */
@@ -10,7 +11,19 @@ export type PickOption = {
   disabled?: boolean;
   struck?: boolean; // shown struck through: a choice that exists but is not allowed here
   muted?: boolean; // greyed out but still pickable (an offline agent: the test waits for it)
+  icon?: ReactNode; // shown before the label, in the list and once picked
 };
+
+/** The label, with the option's icon before it when it has one. */
+const labelOf = (o: PickOption) =>
+  o.icon ? (
+    <span className="pick-icon-label">
+      {o.icon}
+      {o.label}
+    </span>
+  ) : (
+    o.label
+  );
 
 /** Lists longer than this get a search box (typing narrows the list); shorter ones only open and pick. */
 const SEARCH_FROM = 8;
@@ -77,11 +90,11 @@ export function SearchSelect({
         formatOptionLabel={(o, meta) =>
           meta.context === "menu" && o.detail ? (
             <div className={o.muted ? "pick-muted" : undefined}>
-              <div className={o.struck ? "struck" : undefined}>{o.label}</div>
+              <div className={o.struck ? "struck" : undefined}>{labelOf(o)}</div>
               <div className="pick-detail">{o.detail}</div>
             </div>
           ) : (
-            o.label
+            labelOf(o)
           )
         }
         // In a window the list would be cut off at the window's edge: draw it over the page instead.

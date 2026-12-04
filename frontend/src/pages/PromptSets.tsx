@@ -1,11 +1,22 @@
 // Test suites -> Prompt sets tab: named lists of prompts that suites use. Built-in sets (MT-Bench,
 // HumanEval) are locked: they can be viewed and cloned, not edited.
-import { FormEvent, useEffect, useRef, useState } from "react";
+import {
+  DragEvent,
+  FormEvent,
+  ReactNode,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { Trash2 } from "lucide-react";
 import { Link } from "react-router";
 import { api, can } from "../api";
-import { NAME_MAX, TEXT_MAX, PROMPT_MAX } from "../constants";
+import { NAME_MAX, PICTURE_MAX_MB, PICTURE_TYPES, PICTURES_PER_PROMPT, PROMPT_MAX, TEXT_MAX } from "../constants";
 import { approxTokens, fmt, fmtDate } from "../format";
-import { PromptSet, User } from "../types";
+import { Picture, PromptSet, User } from "../types";
 import {
   CharCount,
   Column,
@@ -19,7 +30,18 @@ import {
   useDialog,
   useAction,
   useLoad,
+  idColumn,
 } from "../components";
+import {
+  AddPicturesButton,
+  draggingFiles,
+  pictureFiles,
+  PromptPictures,
+  PromptSetKindIcon,
+  setKindText,
+  uploadPictures,
+  usePictureDrop,
+} from "../components/PromptPictures";
 import { Button } from "@/components/ui/button";
 
 /** "12,345 characters · approx 3,087 tokens". */
@@ -56,6 +78,116 @@ async function promptsFromFile(file: File): Promise<string[]> {
     });
 }
 
+const TEXT_FILE_TYPES = ".txt,.md,.json,.jsonl,.csv,.xml,.html,.py,.log";
+
+/** Help of Upload files: what each kind of file adds, one bullet each. */
+function UploadHelp() {
+  return (
+    <ul className="tip-list">
+      <li>
+        <b>Text files</b> ({TEXT_FILE_TYPES.split(",").join(", ")}): each file is one prompt, as written.
+      </li>
+      <li>
+        <b>.jsonl files:</b> one prompt per line. A line can be a JSON text, or an object with "prompt", "text",
+        "question" or "turns" (the first turn is used); any other line is taken as written.
+      </li>
+      <li>
+        <b>Pictures</b> (JPEG, PNG or WebP, up to {PICTURE_MAX_MB} MB each): each picture becomes a new prompt with that
+        picture; write the question about it in its box.
+      </li>
+      <li>
+        <b>Drag and drop:</b> drop files anywhere in this window to add them the same way. Drop pictures on a prompt to
+        add them to that prompt (up to {PICTURES_PER_PROMPT}).
+      </li>
+      <li>
+        <b>Where they go:</b> new prompts are added at the end; a new set's first empty box is replaced. Empty boxes are
+        left out when saving.
+      </li>
+    </ul>
+  );
+}
+
+/** One prompt in the set window: a card with its number and size, the text, and its pictures. */
+/** One prompt's box. Memoized: with thousands of prompts, a key press redraws only the box typed in. */
+const PromptCard = memo(function PromptCard({
+  index,
+  text,
+  pictureIds,
+  pictureInfo,
+  locked,
+  removable,
+  busy,
+  onText,
+  onRemove,
+  onAddPictures,
+  onRemovePicture,
+}: {
+  index: number;
+  text: string;
+  pictureIds: number[];
+  pictureInfo: Record<number, Picture>;
+  locked: boolean;
+  removable: boolean;
+  busy: boolean;
+  onText: (index: number, text: string) => void;
+  onRemove: (index: number) => void;
+  onAddPictures: (index: number, files: File[]) => void;
+  onRemovePicture: (index: number, place: number) => void;
+}) {
+  const addPictures = (files: File[]) => onAddPictures(index, files);
+  const drop = usePictureDrop(addPictures, locked);
+  const number = index + 1;
+  return (
+    <div className={"set-prompt" + (drop.over ? " drop-over" : "")} {...drop.handlers}>
+      <textarea
+        className="prompt-text"
+        value={text}
+        rows={2}
+        maxLength={PROMPT_MAX}
+        readOnly={locked}
+        aria-label={`Prompt ${number}`}
+        placeholder={
+          locked ? undefined : pictureIds.length ? "Write the question about the picture" : `Prompt ${number}`
+        }
+        onChange={(e) => onText(index, e.target.value)}
+      />
+      {!locked && (
+        <div className="set-prompt-tools">
+          <AddPicturesButton count={pictureIds.length} number={number} busy={busy} onAdd={addPictures} />
+          {removable && (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              type="button"
+              className="prompt-tool danger"
+              title="Remove this prompt"
+              aria-label={`Remove prompt ${number}`}
+              onClick={() => onRemove(index)}
+            >
+              <Trash2 />
+            </Button>
+          )}
+        </div>
+      )}
+      <div className="set-prompt-foot">
+        <span className="small">
+          <b>Prompt {number}</b> <SizeLine characters={text.length} />
+        </span>
+        {drop.over && <span className="drop-note small">Drop to add to prompt {number}</span>}
+        <PromptPictures
+          ids={pictureIds}
+          info={pictureInfo}
+          number={number}
+          readOnly={locked}
+          onRemove={(place) => onRemovePicture(index, place)}
+        />
+      </div>
+    </div>
+  );
+});
+
+const NO_PICTURES: number[] = [];
+
 function PromptSetForm({
   promptSet,
   onClose,
@@ -69,6 +201,12 @@ function PromptSetForm({
   const [name, setName] = useState(promptSet?.name ?? "");
   const [description, setDescription] = useState(promptSet?.description ?? "");
   const [prompts, setPrompts] = useState<string[]>(promptSet ? [] : [""]);
+  // Picture ids per prompt, kept in step with `prompts`; sizes of the pictures by id.
+  const [pictures, setPictures] = useState<number[][]>(promptSet ? [] : [[]]);
+  const [pictureInfo, setPictureInfo] = useState<Record<number, Picture>>({});
+  const [uploadingTo, setUploadingTo] = useState<number | null>(null);
+  const [importing, setImporting] = useState(false);
+  const [dropOver, setDropOver] = useState(false); // files dragged over the window (not over a prompt)
   const [loaded, setLoaded] = useState(!promptSet); // an existing set's prompts come from the server
   const [problem, setProblem] = useState(""); // loading the set, or a file that cannot be added
   const action = useAction();
@@ -81,29 +219,125 @@ function PromptSetForm({
     if (!promptSet) return;
     api<PromptSet>(`/prompt-sets/${promptSet.id}`)
       .then((full) => {
-        setPrompts(full.prompts ?? []);
+        const texts = full.prompts ?? [];
+        const ids = texts.map((_, i) => full.prompt_images?.[i] ?? []);
+        setPrompts(texts);
+        setPictures(ids);
         setLoaded(true);
+        return ids.some((list) => list.length)
+          ? api<Picture[]>("/pictures/info", "POST", { ids: [...new Set(ids.flat())] })
+          : [];
       })
+      .then((found) => rememberPictures(found))
       .catch((e) => setProblem(e.message));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- load once per set; a refreshed list must not overwrite unsaved edits
   }, [promptSet?.id]);
 
-  // 2. Files add prompts at the end (one per file, or one per line of a .jsonl file).
+  function rememberPictures(found: Picture[]) {
+    if (found.length) setPictureInfo((known) => ({ ...known, ...Object.fromEntries(found.map((p) => [p.id, p])) }));
+  }
+
+  // 1b. Pictures: added to one prompt (button or drop), uploaded first, at most 4 per prompt.
+  async function addPictures(index: number, files: File[]) {
+    if (!files.length || uploadingTo !== null) return;
+    if ((pictures[index]?.length ?? 0) + files.length > PICTURES_PER_PROMPT)
+      return setProblem(`A prompt can have at most ${PICTURES_PER_PROMPT} pictures.`);
+    setUploadingTo(index);
+    try {
+      const uploaded = await uploadPictures(files);
+      rememberPictures(uploaded);
+      setPictures((current) => current.map((ids, i) => (i === index ? [...ids, ...uploaded.map((p) => p.id)] : ids)));
+      setProblem("");
+    } catch (e) {
+      setProblem((e as Error).message);
+    } finally {
+      setUploadingTo(null);
+    }
+  }
+
+  // The handlers the prompt boxes get stay the same from render to render, so a box redraws only when its
+  // own values change.
+  const setText = useCallback((index: number, text: string) => {
+    setPrompts((current) => current.map((p, i) => (i === index ? text : p)));
+  }, []);
+  const removePicture = useCallback((index: number, place: number) => {
+    setPictures((current) => current.map((ids, i) => (i === index ? ids.filter((_, p) => p !== place) : ids)));
+  }, []);
+  const removePrompt = useCallback((index: number) => {
+    setPrompts((current) => current.filter((_, i) => i !== index));
+    setPictures((current) => current.filter((_, i) => i !== index));
+  }, []);
+  // addPictures reads the current pictures and upload state: the boxes call its latest version.
+  const latestAddPictures = useRef(addPictures);
+  useLayoutEffect(() => {
+    latestAddPictures.current = addPictures;
+  });
+  const addPicturesTo = useCallback((index: number, files: File[]) => latestAddPictures.current(index, files), []);
+
+  // 2. Files (Upload files or a drop on the window) add prompts at the end: one per text file, one per
+  // line of a .jsonl file, and one per picture (with that picture, its text still to write).
   async function addFiles(fileList: FileList | null) {
     // Copy the list first: the file box is cleared right after this starts, which empties it.
     const files = Array.from(fileList ?? []);
-    if (!files.length) return;
+    if (!files.length || importing) return;
+    const pictureList = pictureFiles(fileList);
+    const textFiles = files.filter((file) => !pictureList.includes(file) && !file.type.startsWith("image/"));
+    if (pictureList.length + textFiles.length < files.length)
+      return setProblem("Only text files and JPEG, PNG or WebP pictures can be added.");
+    setImporting(true);
+    try {
+      const texts = await promptTexts(textFiles);
+      const uploaded = await uploadPictures(pictureList);
+      rememberPictures(uploaded);
+      appendPrompts([...texts, ...uploaded.map(() => "")], [...texts.map(() => []), ...uploaded.map((p) => [p.id])]);
+      if (!name.trim()) setName(files[0].name.replace(/\.[^.]+$/, "").slice(0, NAME_MAX));
+      setProblem("");
+    } catch (e) {
+      setProblem((e as Error).message);
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  async function promptTexts(files: File[]): Promise<string[]> {
     let added: string[] = [];
     for (const chosen of files) added = added.concat(await promptsFromFile(chosen));
     const tooBig = added.find((p) => p.length > PROMPT_MAX);
     if (tooBig)
-      return setProblem(
+      throw new Error(
         `A prompt in the file has ${fmt(tooBig.length, 0)} characters; one prompt can have at most ${fmt(PROMPT_MAX, 0)}.`,
       );
-    setProblem("");
-    // A new set's single empty box is replaced instead of kept.
-    setPrompts((current) => (current.length === 1 && !current[0].trim() ? added : [...current, ...added]));
-    if (!name.trim()) setName(files[0].name.replace(/\.[^.]+$/, "").slice(0, 120));
+    return added;
   }
+
+  // A new set's single empty box (without pictures) is replaced instead of kept.
+  function appendPrompts(texts: string[], pictureIds: number[][]) {
+    const replace = prompts.length === 1 && !prompts[0].trim() && !pictures[0]?.length;
+    setPrompts(replace ? texts : [...prompts, ...texts]);
+    setPictures(replace ? pictureIds : [...pictures, ...pictureIds]);
+  }
+
+  // 2b. A drop anywhere in the window adds files like Upload files; it never lets the browser open the file
+  // (which would leave the page). A drop on a prompt is handled by that prompt.
+  const windowDrop = locked
+    ? {}
+    : {
+        onDragOver: (event: DragEvent) => {
+          if (!draggingFiles(event)) return;
+          const overPrompt = event.defaultPrevented; // a prompt takes these pictures
+          event.preventDefault();
+          setDropOver(!overPrompt);
+        },
+        onDragLeave: (event: DragEvent) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropOver(false);
+        },
+        onDrop: (event: DragEvent) => {
+          if (!draggingFiles(event)) return;
+          event.preventDefault();
+          setDropOver(false);
+          addFiles(event.dataTransfer.files);
+        },
+      };
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -113,6 +347,7 @@ function PromptSetForm({
         name,
         description,
         prompts,
+        prompt_images: pictures,
       }),
     );
     if (ok) onSaved();
@@ -124,7 +359,7 @@ function PromptSetForm({
       onClose={onClose}
       wide
     >
-      <form className="stack" onSubmit={submit}>
+      <form className={"stack" + (dropOver ? " window-drop-over" : "")} onSubmit={submit} {...windowDrop}>
         <ErrorBox error={problem || action.error} />
         {locked && (
           <div className="alert info">
@@ -183,7 +418,7 @@ function PromptSetForm({
             <b>Prompts</b>
             <Info
               text={
-                "One request per prompt, sent exactly as written (a prompt may have several lines).\nSent in this order, then from the top again."
+                "One request per prompt, sent exactly as written (a prompt may have several lines).\nSent in this order, then from the top again.\nPictures: up to 4 per prompt (JPEG, PNG or WebP, up to 10 MB each), sent with the prompt. Only vision models take them, and only Chat requests."
               }
             />
           </span>
@@ -195,45 +430,39 @@ function PromptSetForm({
           {!loaded && <div className="muted">Loading…</div>}
           {loaded &&
             prompts.map((prompt, index) => (
-              <div key={index} className="set-prompt">
-                <div className="row justify-between gap-8">
-                  <span className="small">
-                    <b>Prompt {index + 1}</b> <SizeLine characters={prompt.length} />
-                  </span>
-                  {!locked && prompts.length > 1 && (
-                    <Button
-                      variant="danger"
-                      type="button"
-
-                      onClick={() => setPrompts(prompts.filter((_, i) => i !== index))}
-                      aria-label={`Remove prompt ${index + 1}`}
-                    >
-                      Remove
-                    </Button>
-                  )}
-                </div>
-                <textarea
-                  className="prompt-text"
-                  value={prompt}
-                  rows={4}
-                  maxLength={PROMPT_MAX}
-                  readOnly={locked}
-                  aria-label={`Prompt ${index + 1}`}
-                  onChange={(e) => setPrompts(prompts.map((p, i) => (i === index ? e.target.value : p)))}
-                />
-              </div>
+              <PromptCard
+                key={index}
+                index={index}
+                text={prompt}
+                pictureIds={pictures[index] ?? NO_PICTURES}
+                pictureInfo={pictureInfo}
+                locked={locked}
+                removable={prompts.length > 1}
+                busy={uploadingTo === index}
+                onText={setText}
+                onRemove={removePrompt}
+                onAddPictures={addPicturesTo}
+                onRemovePicture={removePicture}
+              />
             ))}
         </div>
         {!locked && loaded && (
           <div className="row gap-8 flex-wrap">
-            <Button variant="outline" type="button" onClick={() => setPrompts([...prompts, ""])}>
+            <Button
+              variant="outline"
+              type="button"
+              onClick={() => {
+                setPrompts([...prompts, ""]);
+                setPictures([...pictures, []]);
+              }}
+            >
               Add prompt
             </Button>
             <input
               ref={file}
               type="file"
               multiple
-              accept=".txt,.md,.json,.jsonl,.csv,.xml,.html,.py,.log"
+              accept={`${TEXT_FILE_TYPES},${PICTURE_TYPES}`}
               hidden
               aria-label="Prompt files"
               onChange={(e) => {
@@ -241,11 +470,22 @@ function PromptSetForm({
                 e.target.value = "";
               }}
             />
-            <Button variant="outline" type="button" onClick={() => file.current?.click()}>
-              Upload files
-            </Button>
+            <span className="row gap-4">
+              <Button variant="outline" type="button" disabled={importing} onClick={() => file.current?.click()}>
+                {importing ? "Adding files…" : "Upload files"}
+              </Button>
+              <Info
+                text="Add many prompts at once from text files, .jsonl files or pictures."
+                content={<UploadHelp />}
+                wide
+              />
+            </span>
             <span className="muted small">
-              One prompt per file; a .jsonl file adds one prompt per line. Empty boxes are left out when saving.
+              {dropOver ? (
+                <b className="drop-note">Drop to add the files as new prompts</b>
+              ) : (
+                "Or drop files and pictures anywhere in this window. Empty boxes are left out when saving."
+              )}
             </span>
           </div>
         )}
@@ -275,17 +515,23 @@ interface LibraryItem {
   created_at: string;
 }
 
-/** Name and Type: the first columns of the Prompt sets and System prompts lists. */
-export function libraryLeadColumns<T extends LibraryItem>(): Column<T>[] {
+/** Name and Type: the first columns of the Prompt sets and System prompts lists. kind = an icon before
+ * the name and its words for the search box (prompt sets: text only, or text and pictures). */
+export function libraryLeadColumns<T extends LibraryItem>(kind?: {
+  icon: (s: T) => ReactNode;
+  text: (s: T) => string;
+}): Column<T>[] {
   return [
+    idColumn<T>(),
     {
       key: "name",
       label: "Name",
       value: (s) => s.name,
-      filterText: (s) => `${s.name} #${s.id} ${s.description}`,
+      filterText: (s) => `${s.name} #${s.id} ${s.description} ${kind?.text(s) ?? ""}`,
       wrap: true,
       render: (s) => (
         <>
+          {kind?.icon(s)}
           <b>{s.name}</b> <span className="muted small">#{s.id}</span>
           {s.description && (
             <div className="muted small clip-text" title={s.description.slice(0, 500)}>
@@ -384,8 +630,12 @@ export function PromptSetsTab({ user }: { user: User }) {
       danger: true,
     });
     if (!yes) return;
-    await api(`/prompt-sets/${promptSet.id}`, "DELETE").catch((e) => setError(e.message));
-    reload();
+    try {
+      await api(`/prompt-sets/${promptSet.id}`, "DELETE");
+      reload();
+    } catch (e) {
+      setError((e as Error).message);
+    }
   }
   async function clone(promptSet: PromptSet) {
     try {
@@ -397,8 +647,23 @@ export function PromptSetsTab({ user }: { user: User }) {
   }
 
   const columns: Column<PromptSet>[] = [
-    ...libraryLeadColumns<PromptSet>(),
+    ...libraryLeadColumns<PromptSet>({
+      icon: (s) => <PromptSetKindIcon pictures={s.pictures} />,
+      text: (s) => setKindText(s.pictures),
+    }),
     { key: "count", label: "Prompts", num: true, value: (s) => s.count },
+    {
+      key: "pictures",
+      label: (
+        <>
+          Pictures
+          <Info text="Pictures on the prompts, sent with them. A set with pictures needs a vision model and Chat requests." />
+        </>
+      ),
+      num: true,
+      value: (s) => s.pictures,
+      render: (s) => (s.pictures ? fmt(s.pictures, 0) : <span className="muted">–</span>),
+    },
     ...libraryInfoColumns<PromptSet>("First prompt"),
     {
       key: "actions",
@@ -475,7 +740,6 @@ export function PromptSetsTab({ user }: { user: User }) {
             rows={data}
             columns={columns}
             rowKey={(s) => s.id}
-            defaultSort={{ key: "created_at", desc: true }}
             storageKey="prompt-sets"
             empty="No prompt sets yet."
             selection={

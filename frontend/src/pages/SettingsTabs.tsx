@@ -1,16 +1,24 @@
 // Settings tabs (admin): Suite defaults, Storage, Planned tests. Trusted certificates are in
-// Settings.tsx and SSO sign-in in SsoSettings.tsx.
+// Settings.tsx and SSO (OpenID Connect) in SsoSettings.tsx.
 import { FormEvent, useEffect, useRef, useState } from "react";
+import { Link } from "react-router";
 import { api } from "../api";
-import { fmt, fmtDate } from "../format";
+import { fmt, fmtDate, sizeText } from "../format";
 import { TASK_LIMIT_TEXT } from "../texts";
-import { EngineInfo, PauseSettings, ServerMetricsOptions } from "../types";
+import { AuditSettings, EngineInfo, PauseSettings, ServerMetricsOptions } from "../types";
 import { ErrorBox, Field, Info, Modal, NumberInput, SearchSelect, useAction, useLoad } from "../components";
 import { BashWarning } from "../components/ToolTaskPanel";
-import { CONCURRENCY_INFO, RandomOrderSwitch, ServerMetricsPicker, UniquePromptsSwitch } from "./Suites";
+import {
+  CONCURRENCY_INFO,
+  LOAD_TYPE_OPTIONS,
+  RandomOrderSwitch,
+  ServerMetricsPicker,
+  UniquePromptsSwitch,
+} from "./Suites";
 import { Button } from "@/components/ui/button";
 
 type SuiteDefaults = {
+  load_type?: "concurrency" | "kv_cache";
   engine: "guidellm" | "aiperf";
   max_tokens: number;
   concurrency_levels: number[];
@@ -84,6 +92,17 @@ function DefaultsForm({ initial }: { initial: SuiteDefaults }) {
       <ErrorBox error={action.error} />
       {saved.node}
       <div className="form-grid">
+        <Field
+          label="Load type"
+          info="The load type the New suite window starts with. Its values come from the matching section below."
+        >
+          <SearchSelect
+            ariaLabel="Load type"
+            value={values.load_type ?? "concurrency"}
+            onChange={(v: "concurrency" | "kv_cache") => set("load_type", v)}
+            options={LOAD_TYPE_OPTIONS}
+          />
+        </Field>
         <Field label="Benchmark engine" info="The engine new suites start with, for both load types.">
           <SearchSelect
             ariaLabel="Engine"
@@ -124,7 +143,8 @@ function DefaultsForm({ initial }: { initial: SuiteDefaults }) {
 
       <h3 className="m-0 mt-2 border-t border-border pt-4 text-base font-semibold">KV cache filling</h3>
       <div className="muted small">
-        Used when a new suite's load type is switched to KV cache filling. No warm-up, and the prompts keep their order.
+        Used when a new suite starts as, or is switched to, KV cache filling. No warm-up, and the prompts keep their
+        order.
       </div>
       <div className="form-grid">
         <Field
@@ -200,14 +220,8 @@ type StorageInfo = {
   database_size_bytes: number | null;
   database_version: string | null; // 0001-0007, then the app version that made each update
   counts: { runs: number; requests: number; samples: number };
+  pictures: { count: number; bytes: number };
 };
-
-function sizeText(bytes: number | null): string {
-  if (bytes === null) return "unknown";
-  if (bytes < 1024 * 1024) return `${fmt(bytes / 1024, 0)} KB`;
-  if (bytes < 1024 ** 3) return `${fmt(bytes / 1024 ** 2, 1)} MB`;
-  return `${fmt(bytes / 1024 ** 3, 2)} GB`;
-}
 
 export function StorageTab() {
   const info = useLoad(() => api<StorageInfo>("/settings/storage"), []);
@@ -326,6 +340,14 @@ export function StorageTab() {
             <div className="value">{fmt(info.data.counts.samples, 0)}</div>
             <div className="sub">can be removed after N days</div>
           </div>
+          <div className="card tile">
+            <div className="label">
+              Pictures
+              <Info text="Pictures on the prompts of prompt sets, kept while a prompt set, suite or run uses them. Unused ones are removed once an hour, a day after upload." />
+            </div>
+            <div className="value">{sizeText(info.data.pictures.bytes)}</div>
+            <div className="sub">{fmt(info.data.pictures.count, 0)} pictures, part of the database</div>
+          </div>
         </div>
       )}
       <form className="card stack" onSubmit={save}>
@@ -347,6 +369,98 @@ export function StorageTab() {
           <Button>Save</Button>
         </div>
       </form>
+    </section>
+  );
+}
+
+// ------------------------------------------------------------------ Audit log
+
+const EVENT_TYPES: { id: keyof Omit<AuditSettings, "keep_days" | "enabled">; label: string; explain: string }[] = [
+  {
+    id: "changes",
+    label: "Changes",
+    explain: "Creating, editing and deleting items, runs, users, groups and settings.",
+  },
+  { id: "sign_ins", label: "Sign-ins and sign-outs", explain: "Each sign-in and sign-out, with the address." },
+  {
+    id: "failed_sign_ins",
+    label: "Failed sign-ins",
+    explain: "Wrong passwords and failed SSO sign-ins, with the address.",
+  },
+  { id: "agent_sign_ups", label: "Agent sign-ups", explain: "Agents signing up, and sign-ups with an unknown token." },
+];
+
+function AuditForm({ initial }: { initial: AuditSettings }) {
+  const [values, setValues] = useState(initial);
+  const action = useAction();
+  const saved = useSavedNote();
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    if (await action.run(() => api("/settings/audit", "PUT", values))) saved.show("Saved.");
+  }
+  return (
+    <form className="card stack" onSubmit={save}>
+      <ErrorBox error={action.error} />
+      {saved.node}
+      <label className="check metric-check">
+        <input
+          type="checkbox"
+          checked={values.enabled}
+          onChange={(e) => setValues({ ...values, enabled: e.target.checked })}
+        />
+        <span>
+          <b>Enable audit log</b>
+          <div className="muted small">Off (default): nothing is recorded.</div>
+        </span>
+      </label>
+      <div className={values.enabled ? "" : "is-off"}>
+        <b>Event types</b> <Info text={"All on by default.\nChanging these settings is always recorded."} />
+      </div>
+      {EVENT_TYPES.map((type) => (
+        <label key={type.id} className={"check metric-check sub-option" + (values.enabled ? "" : " is-off")}>
+          <input
+            type="checkbox"
+            disabled={!values.enabled}
+            checked={values[type.id]}
+            onChange={(e) => setValues({ ...values, [type.id]: e.target.checked })}
+          />
+          <span>
+            <b>{type.label}</b>
+            <div className="muted small">{type.explain}</div>
+          </span>
+        </label>
+      ))}
+      <div className="form-grid">
+        <Field
+          label="Keep logs for (days)"
+          hint="0 = keep forever."
+          info={"Lines older than this many days are deleted once an hour.\nDefault: 365 days."}
+        >
+          <NumberInput
+            min={0}
+            max={3650}
+            value={values.keep_days}
+            onChange={(keep_days) => setValues({ ...values, keep_days })}
+            required
+          />
+        </Field>
+      </div>
+      <div className="row justify-end">
+        <Button disabled={action.busy}>Save</Button>
+      </div>
+    </form>
+  );
+}
+
+export function AuditTab() {
+  const settings = useLoad(() => api<AuditSettings>("/settings/audit"), []);
+  return (
+    <section className="stack">
+      <div className="muted small">
+        What the <Link to="/audit">Audit log</Link> records and how long it keeps it.
+      </div>
+      <ErrorBox error={settings.error} />
+      {settings.data && <AuditForm initial={settings.data} />}
     </section>
   );
 }

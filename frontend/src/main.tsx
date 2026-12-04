@@ -15,6 +15,7 @@ import { SuitesPage } from "./pages/Suites";
 import { SettingsPage } from "./pages/Settings";
 import { AccessPage } from "./pages/Access";
 import { AboutPage } from "./pages/About";
+import { AuditLogPage } from "./pages/AuditLog";
 import { AiPanel, SparkIcon } from "./components/AiPanel";
 import { toggleAi, useAi } from "./ai";
 import "./styles.css";
@@ -27,6 +28,7 @@ import {
   MonitorSmartphone,
   Monitor,
   Moon,
+  ScrollText,
   Server,
   Settings as SettingsIcon,
   Sun,
@@ -56,7 +58,8 @@ function Logo() {
 }
 
 const SSO_ERRORS: Record<string, string> = {
-  unreachable: "Could not reach the SSO provider. Try again later, or ask an admin to check Settings -> SSO.",
+  unreachable:
+    "Could not reach the SSO provider. Try again later, or ask an admin to check Settings -> SSO (OpenID Connect).",
   denied: "The SSO provider did not sign you in. Try again, or ask an admin.",
   name_taken: "Your SSO username is already used by a local account. Ask an admin to rename or delete that account.",
   failed: "SSO sign-in failed. Try again, or ask an admin to look at the app log.",
@@ -251,6 +254,10 @@ function App() {
               <Users />
               Access
             </NavLink>
+            <NavLink to="/audit" className={link}>
+              <ScrollText />
+              Audit log
+            </NavLink>
             <NavLink to="/settings" className={link}>
               <SettingsIcon />
               Settings
@@ -311,6 +318,7 @@ function App() {
           <Route path="/endpoints" element={<EndpointsPage user={user} />} />
           {can(user, "admin") && <Route path="/settings" element={<SettingsPage />} />}
           {can(user, "admin") && <Route path="/access" element={<AccessPage me={user} />} />}
+          {can(user, "admin") && <Route path="/audit" element={<AuditLogPage />} />}
           <Route path="/about" element={<AboutPage />} />
           <Route path="*" element={<Navigate to="/runs" replace />} />
         </Routes>

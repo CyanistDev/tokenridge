@@ -493,7 +493,9 @@ async def choice_options(app: AppClient, source: str, ids: list, recommended) ->
             {
                 "id": s["id"],
                 "label": s["name"],
-                "explanation": ("built-in · " if s.get("locked") else "") + f"{s.get('count', 0)} prompts",
+                "explanation": ("built-in · " if s.get("locked") else "")
+                + f"{s.get('count', 0)} prompts"
+                + (f" · {s['pictures']} pictures" if s.get("pictures") else ""),
                 "first": bool(s.get("locked")),
             }
             for s in await app.get("/prompt-sets")
@@ -575,7 +577,7 @@ async def list_endpoints(app: AppClient, args: dict) -> Any:
 
 
 async def list_prompt_sets(app: AppClient, args: dict) -> Any:
-    keys = ["id", "name", "description", "count", "characters"]
+    keys = ["id", "name", "description", "count", "pictures", "characters"]
     sets = sorted(await app.get("/prompt-sets"), key=lambda s: not s.get("locked"))
     # Built-in first and named so: with copies like "HumanEval (copy)" listed first, the model took a copy.
     return {
@@ -602,7 +604,7 @@ async def get_prompt_set(app: AppClient, args: dict) -> Any:
     limit = max(1, min(int(args.get("max_prompts") or 5), 50))
     prompts = found.get("prompts") or []
     return {
-        **{k: found.get(k) for k in ("id", "name", "description", "count", "characters")},
+        **{k: found.get(k) for k in ("id", "name", "description", "count", "pictures", "characters")},
         "prompts": [short(p, 400) for p in prompts[:limit]],
     }
 
@@ -733,7 +735,9 @@ async def suite_base(app: AppClient, args: dict) -> dict:
         return dict(base["config"])
     defaults = dict(await app.get("/settings/suite-defaults"))
     kv_cache = defaults.pop("kv_cache", None) or {}
-    if (args.get("config") or {}).get("load_type") == "kv_cache":
+    # The load type asked for, else the one new suites start with (Settings -> Suite defaults).
+    defaults["load_type"] = (args.get("config") or {}).get("load_type") or defaults.get("load_type", "concurrency")
+    if defaults["load_type"] == "kv_cache":
         # A KV cache filling suite starts from its own section of the defaults (as in the suite window).
         defaults.update(kv_cache, warmup_requests=0, random_order=False)
     return defaults

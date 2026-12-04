@@ -14,6 +14,7 @@ prompts, all its repetitions; repetition 1 is cold, later ones warm (the same ta
 """
 
 import asyncio
+import base64
 import logging
 import os
 import random
@@ -123,6 +124,7 @@ async def run(job: dict, client: AppClient, endpoint_transport: httpx.AsyncBaseT
             engines.write_ca_bundle(work_dir, job["ca_pems"], NO_CERTS_DIR),
             is_cancelled=state.stopped,
         )
+        context.picture_paths = await download_pictures(state, config, work_dir / "pictures")
         verify = tls.verify_setting(job["tls_verify"], job["ca_pems"])
         async with httpx.AsyncClient(verify=verify, transport=endpoint_transport) as endpoint:
             try:
@@ -150,6 +152,19 @@ async def run(job: dict, client: AppClient, endpoint_transport: httpx.AsyncBaseT
     finally:
         reporter.cancel()
         shutil.rmtree(work_dir, ignore_errors=True)
+
+
+async def download_pictures(state: "Job", config: dict, folder: Path) -> dict[int, Path]:
+    """The pictures of the run's prompts, fetched once before the first stage: id -> file."""
+    ids = sorted({picture_id for ids in config.get("prompt_images") or [] for picture_id in ids or []})
+    if not ids:
+        return {}
+    folder.mkdir(parents=True, exist_ok=True)
+    paths = {}
+    for picture_id in ids:
+        data, media_type = await state.client.picture(state.run_id, state.token, picture_id)
+        paths[picture_id] = await asyncio.to_thread(engines.write_picture, folder, picture_id, data, media_type)
+    return paths
 
 
 def task_preview(task: dict) -> str:
@@ -183,6 +198,9 @@ async def run_stages(state: Job, job: dict, context, endpoint: httpx.AsyncClient
     # 1. Check the endpoint answers (trying again until its give-up time), and warm it up.
     live["text"] = "Checking endpoint"
     await check_endpoint_until(state, endpoint, config, model, base_url, headers, job.get("give_up_minutes") or 0)
+    if context.picture_paths:
+        live["text"] = "Checking the model reads pictures"
+        await check_pictures(endpoint, config, model, base_url, headers, context.picture_paths)
     # KV cache filling: the size of the server's KV cache in tokens, to show each count as a share
     # of it (None when /metrics does not report it).
     metrics_headers = vllm_metrics.metrics_headers(job)
@@ -345,6 +363,34 @@ async def check_endpoint_until(
         while time.monotonic() < next_try:
             state.check_cancel()
             await asyncio.sleep(min(0.2, CHECK_RETRY_SECONDS))
+
+
+PICTURE_MEDIA_TYPES = {".jpg": "image/jpeg", ".png": "image/png"}
+
+
+async def check_pictures(
+    client: httpx.AsyncClient, config: dict, model: str, base_url: str, headers: dict, paths: dict[int, Path]
+) -> None:
+    """One request with the first prompt that has a picture, before the stages: a model that cannot read
+    pictures fails here with a plain message, not with every request of the first stage."""
+    row = next(i for i, ids in enumerate(config["prompt_images"]) if ids)
+    path = paths[config["prompt_images"][row][0]]
+    data = base64.b64encode(await asyncio.to_thread(path.read_bytes)).decode()
+    picture = {"type": "image_url", "image_url": {"url": f"data:{PICTURE_MEDIA_TYPES[path.suffix]};base64,{data}"}}
+    content = [picture, {"type": "text", "text": config["prompts"][row]}]
+    body = {**config["extra_body"], "model": model, "max_tokens": 1, "messages": [{"role": "user", "content": content}]}
+    try:
+        response = await client.post(
+            base_url + "/chat/completions", json=body, headers=headers, timeout=config["request_timeout_s"]
+        )
+    except Exception as exc:
+        raise RuntimeError(f"Picture check failed: {type(exc).__name__}: {exc}") from exc
+    if response.status_code != 200:
+        raise RuntimeError(
+            "The model did not take a picture. These prompts have pictures, so the endpoint needs a model "
+            f"that reads pictures (a vision model). The server answered HTTP {response.status_code}: "
+            f"{response.text[:300]}"
+        )
 
 
 async def send_check_request(

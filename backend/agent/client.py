@@ -105,5 +105,13 @@ class AppClient:
         """What a kubectl / helm / curl task of this run did."""
         await self._job_call(run_id, token, "tasks", result, retry=True)
 
+    async def picture(self, run_id: int, token: str, picture_id: int) -> tuple[bytes, str]:
+        """One picture of this run's prompts: (the file, its media type)."""
+        response = await self.http.get(f"/api/agent/runs/{run_id}/pictures/{picture_id}", headers=self._bearer(token))
+        if response.status_code in (401, 410):
+            raise JobGone(f"run {run_id}: {response.status_code}")
+        response.raise_for_status()
+        return response.content, response.headers.get("content-type", "")
+
     async def finish(self, run_id: int, token: str, result: dict) -> None:
         await self._job_call(run_id, token, "finish", result, retry=True)

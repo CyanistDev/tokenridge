@@ -68,7 +68,7 @@ export function useAiForm(form: AiForm) {
   const values = JSON.stringify(form.values);
   useEffect(() => {
     setState({ form });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the form object is new on every render; its values are compared as text, so the assistant is told only when they change
   }, [values, form.title]);
   useEffect(
     () => () => {

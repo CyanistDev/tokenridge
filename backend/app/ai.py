@@ -11,6 +11,7 @@ How a turn works:
 """
 
 import asyncio
+import ipaddress
 import json
 import re
 import uuid
@@ -18,6 +19,7 @@ from collections.abc import AsyncIterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
@@ -151,6 +153,7 @@ async def model_name(target: Target) -> str:
     """The endpoint's model, or the first one the server lists."""
     if target.model:
         return target.model
+    await refuse_app_own_addresses(target.base_url)
     async with httpx.AsyncClient(verify=target.verify, timeout=15) as client:
         response = await client.get(target.base_url + "/models", headers=target.headers)
         response.raise_for_status()
@@ -165,6 +168,24 @@ async def model_name(target: Target) -> str:
 
 class LlmError(Exception):
     pass
+
+
+async def refuse_app_own_addresses(base_url: str) -> None:
+    """The assistant's calls leave from the app server, so they may not go to the app's own machine
+    (loopback) or to link-local addresses (cloud metadata services): a model server is never there, and
+    their answer would show in the chat. Private addresses stay allowed: model servers live there."""
+    host = urlsplit(base_url).hostname or ""
+    try:
+        found = await asyncio.get_running_loop().getaddrinfo(host, None)
+    except OSError:
+        return  # an unknown name fails on the request itself, with the usual "could not reach" error
+    for *_, sockaddr in found:
+        address = ipaddress.ip_address(sockaddr[0])
+        if address.is_loopback or address.is_link_local or address.is_unspecified:
+            raise LlmError(
+                f"The address {host} points at the app's own machine or a link-local address ({address}): "
+                "use the model server's own address"
+            )
 
 
 THINK_BLOCK = re.compile(r"<think>(.*?)</think>", re.DOTALL)
@@ -218,6 +239,7 @@ async def stream_completion(
         body["chat_template_kwargs"] = {"enable_thinking": thinking}
     content, reasoning, calls = "", "", {}
     timeout = httpx.Timeout(300, connect=10)
+    await refuse_app_own_addresses(target.base_url)
     async with (
         httpx.AsyncClient(verify=target.verify, timeout=timeout) as client,
         client.stream("POST", target.base_url + "/chat/completions", json=body, headers=target.headers) as response,
@@ -813,6 +835,7 @@ async def complete_once(target: Target, messages: list[dict]) -> str:
         "max_tokens": 300,
         "chat_template_kwargs": {"enable_thinking": False},
     }
+    await refuse_app_own_addresses(target.base_url)
     async with httpx.AsyncClient(verify=target.verify, timeout=httpx.Timeout(60, connect=10)) as client:
         response = await client.post(target.base_url + "/chat/completions", json=body, headers=target.headers)
     response.raise_for_status()

@@ -51,7 +51,9 @@ different servers run at the same time; an agent keeps nothing on disk.
 
 - **Save your servers once:** address, model and API key (stored encrypted), then reuse them in every test.
 - **Build test suites:** pick the prompts, how many users at the same time (say 1, 10, 50, 100), how many
-  requests per level and how often to repeat it. Ready-made suites are included: two starter benchmarks (one per engine), a KV cache test and a stress test that ramps from 50 to 500 concurrent requests.
+  requests per level and how often to repeat it. Ready-made suites are included: two concurrency benchmarks (one per engine), a KV cache test and a stress test that ramps from 50 to 500 concurrent requests.
+- **Prompt sets:** your own prompts, or built-in sets (MT-Bench, HumanEval, GSM8K, MMLU, UltraChat). Up to 4
+  pictures per prompt for vision models, with a built-in CLEVR picture set.
 - **Two kinds of tests:**
   - **Speed under load:** how throughput and waiting times change as more people use the server at once.
   - **KV cache filling:** how many different long prompts the server's prefix cache really holds, which
@@ -70,7 +72,7 @@ different servers run at the same time; an agent keeps nothing on disk.
   `--enable-auto-tool-choice --tool-call-parser …`, llama.cpp: `--jinja`).
 - **Teams:** user accounts with reader, tester and admin roles, groups, and single sign-on (OpenID Connect).
 - **REST API:** everything the pages do, with the same roles, for your own scripts. For example
-  `curl -u reader:PASSWORD http://localhost:8085/api/runs`. The API docs are at `/api/docs` (sign in to the app first).
+  `curl -u reader:PASSWORD http://localhost:8080/api/runs`. The API docs are at `/api/docs` (sign in to the app first).
 
 ## Quick start
 
@@ -94,7 +96,7 @@ You need Docker with Docker Compose. The app and its agent are two images on Doc
    AGENT_SIGNUP_TOKEN=random-value
    ```
 
-3. Start it and open http://localhost:8085:
+3. Start it and open http://localhost:8080:
 
    ```bash
    docker compose up -d
@@ -119,15 +121,18 @@ covers hardware needs, every page and every setting.
 ## More agents
 
 To test a model server from close by, start another agent next to it. It only connects out to the app, so
-that machine needs no open port:
+that machine needs no open port. Save this as `compose.yaml` on that machine and run `docker compose up -d`:
 
-```bash
-docker run -d --name tokenridge-agent \
-  --read-only --tmpfs /tmp:mode=1777 --tmpfs /home/agent:mode=1777 \
-  -e TOKENRIDGE_URL=http://address-of-the-app:8085 \
-  -e TOKENRIDGE_AGENT_NAME=gpu-server-1 \
-  -e TOKENRIDGE_AGENT_TOKEN=value-of-AGENT_SIGNUP_TOKEN \
-  cyanistdev/tokenridge-agent
+```yaml
+services:
+  tokenridge-agent:
+    image: cyanistdev/tokenridge-agent:latest
+    container_name: tokenridge-agent
+    restart: unless-stopped
+    environment:
+      TOKENRIDGE_URL: http://address-of-the-app:8080
+      TOKENRIDGE_AGENT_NAME: gpu-server-1
+      TOKENRIDGE_AGENT_TOKEN: value-of-AGENT_SIGNUP_TOKEN
 ```
 
 It then appears in **Settings → Agents** by itself. In **New run** you pick which agent runs the test, and in
@@ -178,6 +183,25 @@ back and stops, and its log says why: start the previous version again, or fix t
 never opens data a newer one has updated: it stops and says which version the data needs. With PostgreSQL,
 the same command shows the `pg_dump` command to use instead.
 
+## Move from SQLite to PostgreSQL
+
+For an install already in use. The command copies everything into a new, empty PostgreSQL database and checks
+it, or saves nothing. The SQLite file is only read, never changed.
+
+**Undo:** stop the app and the agents, remove `DATABASE_URL` from `.env` and start them again. The SQLite data is
+as it was before the move; anything added after the move stays only in PostgreSQL.
+
+1. Start the new version on SQLite once. Let running tests finish and pause repeating planned tests. Then stop
+   the app and every agent, also agents on other computers: `docker compose stop`.
+2. Back up the `tokenridge-data` volume and `.env`. Keep the same `ENCRYPTION_KEY` and `SECRET_KEY` (or the
+   `encryption.key` and `secret.key` files in `/data` when they are not set): saved API keys need them.
+3. Make an empty PostgreSQL database the app's container can reach and set `DATABASE_URL` in `.env`. Do not
+   start the app yet.
+4. Copy: `docker compose run --rm --no-deps tokenridge python -m app.copy_to_postgres`
+5. Only when it ends with `Copied and checked`: start the app with `docker compose up -d --no-deps tokenridge`,
+   check sign-in, runs and endpoints, and its log. Then start the agents (`docker compose up -d`) and resume the
+   planned tests.
+
 ## Settings
 
 Settings go in `.env`. The ones people change most:
@@ -187,6 +211,7 @@ Settings go in `.env`. The ones people change most:
 - **`SECURE_AGENTS`:** `true` = agents sign up only with tokens made in the app (default `false`).
 - **`DATABASE_URL`:** PostgreSQL instead of the built-in SQLite.
 - **`PUBLIC_URL`, `COOKIE_SECURE`:** when the app sits behind a proxy with HTTPS.
+- **`FORWARDED_ALLOW_IPS`:** the proxy's address, so the app reads each visitor's real address from `X-Forwarded-For`.
 - On / off settings (`SECURE_AGENTS`, `COOKIE_SECURE`) are on with `true` or `1`; anything else is off.
 - **`OIDC_…`:** single sign-on with any OpenID Connect provider.
 
@@ -200,7 +225,7 @@ The full list is under [All settings](https://tokenridge-docs.ibahadirsoylu.com/
   sent to the server it was saved for: a new address needs the key typed again.
 - **Wrong passwords:** after 10 wrong passwords for one name from one address, that name is locked from that
   address for 15 minutes (30 from one address lock the address). Behind a proxy every user comes from the
-  proxy's address, so they share the address limit.
+  proxy's address, so they share the address limit, unless `FORWARDED_ALLOW_IPS` names the proxy.
 - **API keys and the SSO secret** are stored encrypted and never sent back to the browser. Passwords are
   stored as scrypt hashes.
 - **On a shared network, use HTTPS.** Scripts can sign in with HTTP Basic auth, which is readable on plain HTTP.
@@ -225,6 +250,7 @@ TokenRidge is under the **Sustainable Use License 1.0**. In short:
 
 That's a summary, not legal advice: the [LICENSE](LICENSE) file is what counts.
 
-The built-in prompts keep their own licences (MT-Bench: Apache-2.0, HumanEval: MIT), and GuideLLM and
+The built-in prompts keep their own licences (MT-Bench: Apache-2.0; HumanEval, GSM8K, MMLU, UltraChat: MIT;
+CLEVR pictures: CC BY 4.0), and GuideLLM and
 AIPerf are under their own licences too. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the
 `licenses/` folder.

@@ -5,6 +5,7 @@ import contextlib
 import json
 import logging
 import re
+import shutil
 import unicodedata
 from datetime import datetime, timedelta
 from typing import Annotated, Any, Literal
@@ -12,15 +13,17 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request, Response
-from fastapi.responses import RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, object_session
+from sqlalchemy.orm import Session, defer, object_session
+from starlette.background import BackgroundTask
 
 from . import (
     agent_api,
     agents,
+    audit,
     config,
     engines,
     exports,
@@ -33,6 +36,7 @@ from . import (
     tool_commands,
     vllm_metrics,
 )
+from . import pictures as pictures_module
 from .auth import (
     AdminUser,
     CurrentUser,
@@ -45,15 +49,18 @@ from .auth import (
     set_new_session_key,
     set_password_of,
 )
+from .builtin_prompts import listed_order, newest_first
 from .db import (
     LABEL_MAX,
     NAME_MAX,
     Agent,
+    AuditEvent,
     CaCert,
     Endpoint,
     Group,
     Kubeconfig,
     MetricSample,
+    PromptImage,
     PromptSet,
     RequestResult,
     Run,
@@ -75,6 +82,7 @@ from .scheduling import (
     make_runs,
     next_time,
     next_times,
+    pictures_per_prompt,
     preset_cron,
     resolve_prompts,
     schedule_cron,
@@ -138,13 +146,20 @@ def login(request: Request, db: SessionDep):
     request.session.update(uid=user.id, pw=session_token(user))
     user.last_login_at = now()
     db.commit()
+    audit.record(user.username, "Signed in", address=client_address(request), category="sign_ins")
     return me_out(user)
 
 
-def sso_error(code: str, detail) -> RedirectResponse:
+def client_address(request: Request) -> str:
+    return request.client.host if request.client else ""
+
+
+def sso_error(code: str, detail, request: Request | None = None) -> RedirectResponse:
     """Back to the sign-in page with a code only; the page shows a fixed text for it (never text from
     the address). The details go to the app log."""
     log.warning("SSO sign-in error (%s): %s", code, detail)
+    address = client_address(request) if request else ""
+    audit.record("", f"SSO sign-in failed: {code}", address=address, category="failed_sign_ins")
     return RedirectResponse(f"/?sso_error={code}")
 
 
@@ -158,7 +173,7 @@ async def sso_login(request: Request, db: SessionDep):
         client = sso.get_client(settings, db)
         return await client.authorize_redirect(request, sso.redirect_uri(settings, request))
     except Exception as exc:
-        return sso_error("unreachable", exc)
+        return sso_error("unreachable", exc, request)
 
 
 @router.get("/auth/sso/callback", name="sso_callback")
@@ -170,7 +185,7 @@ async def sso_callback(request: Request, db: SessionDep):
     try:
         if request.query_params.get("error"):
             reason = request.query_params.get("error_description") or request.query_params["error"]
-            return sso_error("denied", reason[:300])
+            return sso_error("denied", reason[:300], request)
         client = sso.get_client(settings, db)
         token = await client.authorize_access_token(request)
         claims = dict(token.get("userinfo") or {})
@@ -180,13 +195,14 @@ async def sso_callback(request: Request, db: SessionDep):
                 claims.update({k: v for k, v in (await client.userinfo(token=token)).items() if k not in claims})
         user = sso.sign_in(db, settings, claims)
     except sso.UsernameTaken as exc:
-        return sso_error("name_taken", exc)
+        return sso_error("name_taken", exc, request)
     except Exception as exc:
-        return sso_error("failed", exc)
+        return sso_error("failed", exc, request)
     # "via" and "sso_sid" let Sign out also end the session at the provider.
     request.session.update(
         uid=user.id, pw=session_token(user), via="sso", sso_sid=sso.remember_id_token(token.get("id_token"))
     )
+    audit.record(user.username, "Signed in with SSO", address=client_address(request), category="sign_ins")
     return RedirectResponse("/")
 
 
@@ -195,6 +211,9 @@ async def logout(request: Request, db: SessionDep):
     """End the TokenRidge session. For someone who signed in with SSO, also return the provider's
     sign-out address; the browser goes there, so the SSO button does not sign straight back in."""
     via_sso, sid = request.session.get("via") == "sso", request.session.get("sso_sid")
+    user = db.get(User, request.session["uid"]) if request.session.get("uid") else None
+    if user:
+        audit.record(user.username, "Signed out", address=client_address(request), category="sign_ins")
     request.session.clear()
     redirect = None
     if via_sso:
@@ -399,6 +418,57 @@ def delete_group(group_id: int, db: SessionDep, _: AdminUser):
     db.delete(get_or_404(db, Group, group_id))
     commit_keeping_an_admin(db)
     return {"ok": True}
+
+
+# ------------------------------------------------------------------ audit log (admin)
+
+AUDIT_SHOWN = 5000  # the newest lines on the Audit log page
+
+
+def audit_out(event: AuditEvent) -> dict:
+    return {
+        "id": event.id,
+        "at": iso(event.at),
+        "username": event.username,
+        "action": event.action,
+        "target_kind": event.target_kind,
+        "target_id": event.target_id,
+        "target_name": event.target_name,
+        "details": event.details or {},
+        "address": event.address,
+    }
+
+
+class AuditSettingsIn(BaseModel):
+    """Settings -> Audit log: on or off (off by default), the event types recorded and how long lines are kept."""
+
+    enabled: bool
+    changes: bool
+    sign_ins: bool
+    failed_sign_ins: bool
+    agent_sign_ups: bool
+    keep_days: int = Field(ge=0, le=3650)  # 0 = keep forever
+
+
+@router.get("/settings/audit")
+def get_audit_settings(db: SessionDep, _: AdminUser):
+    return settings_store.get_setting(db, "audit")
+
+
+@router.put("/settings/audit")
+def put_audit_settings(body: AuditSettingsIn, db: SessionDep, _: AdminUser):
+    return settings_store.save_setting(db, "audit", body.model_dump())
+
+
+@router.get("/audit")
+def list_audit(db: SessionDep, _: AdminUser, limit: Annotated[int, Query(ge=1, le=50_000)] = AUDIT_SHOWN):
+    """The newest audit lines first, how many there are in all, and whether the log is on."""
+    events = db.scalars(select(AuditEvent).order_by(AuditEvent.id.desc()).limit(limit))
+    return {
+        "events": [audit_out(e) for e in events],
+        "total": db.scalar(select(func.count(AuditEvent.id))),
+        "enabled": settings_store.get_setting(db, "audit")["enabled"],
+    }
 
 
 # ------------------------------------------------------------------ settings: SSO (admin)
@@ -909,19 +979,42 @@ class PromptSetIn(BaseModel):
     name: str = Field(min_length=1, max_length=NAME_MAX)
     description: str = Field("", max_length=TEXT_MAX)
     prompts: list[str] = Field(min_length=1, max_length=SET_PROMPTS_MAX)
+    # Picture ids per prompt, in the order of `prompts` (shorter or empty = no pictures).
+    prompt_images: list[list[int]] = Field(default_factory=list, max_length=SET_PROMPTS_MAX)
+
+    @model_validator(mode="after")
+    def drop_empty(self) -> "PromptSetIn":
+        """Empty boxes are dropped; a prompt with pictures needs a text too."""
+        if len(self.prompt_images) > len(self.prompts):
+            raise ValueError("there are more picture lists than prompts")
+        pictures = [
+            list(self.prompt_images[i]) if i < len(self.prompt_images) else [] for i in range(len(self.prompts))
+        ]
+        kept = []
+        for number, (text, ids) in enumerate(zip(self.prompts, pictures, strict=True), 1):
+            if len(ids) > pictures_module.MAX_PER_PROMPT:
+                raise ValueError(f"prompt {number} has more than {pictures_module.MAX_PER_PROMPT} pictures")
+            if text.strip():
+                kept.append((text.strip(), ids))
+            elif ids:
+                raise ValueError(f"prompt {number} has pictures but no text: add a question about them")
+        if not kept:
+            raise ValueError("a prompt set needs at least one prompt")
+        self.prompts = [text for text, _ in kept]
+        self.prompt_images = [ids for _, ids in kept] if any(ids for _, ids in kept) else []
+        return self
 
     @field_validator("prompts")
     @classmethod
     def valid_prompts(cls, value: list[str]) -> list[str]:
-        # 1. Empty boxes are dropped; at least one prompt must stay.
-        value = [p.strip() for p in value if p.strip()]
-        if not value:
+        # 1. At least one box must have text (empty ones are dropped after this check).
+        if not any(p.strip() for p in value):
             raise ValueError("a prompt set needs at least one prompt")
         # 2. Size limits, per prompt and for the whole set.
         for number, prompt in enumerate(value, 1):
-            if len(prompt) > PROMPT_MAX:
+            if len(prompt.strip()) > PROMPT_MAX:
                 raise ValueError(f"prompt {number} is longer than {PROMPT_MAX:,} characters")
-        if sum(len(p) for p in value) > SET_CHARS_MAX:
+        if sum(len(p.strip()) for p in value) > SET_CHARS_MAX:
             raise ValueError(f"all prompts together are longer than {SET_CHARS_MAX:,} characters")
         return value
 
@@ -949,8 +1042,10 @@ def set_out(s: PromptSet, used_by: list[dict], full: bool = False) -> dict:
     prompts = s.prompts or []
     out = library_item_out(s, used_by, characters=sum(len(p) for p in prompts), preview=prompts[0] if prompts else "")
     out["count"] = len(prompts)
+    out["pictures"] = sum(len(ids or []) for ids in s.prompt_images or [])
     if full:
         out["prompts"] = prompts
+        out["prompt_images"] = pictures_per_prompt(s)
     return out
 
 
@@ -986,9 +1081,8 @@ def suites_using(db: Session) -> dict[int, list[dict]]:
 
 @router.get("/prompt-sets")
 def list_prompt_sets(db: SessionDep, _: ReaderUser):
-    # Built-in sets first, then the user's own sets by name.
     usage = suites_using(db)
-    rows = db.scalars(select(PromptSet).order_by(PromptSet.locked, PromptSet.name)).all()
+    rows = listed_order(db.scalars(select(PromptSet)).all(), newest_first)
     return [set_out(s, usage.get(s.id, [])) for s in rows]
 
 
@@ -1000,7 +1094,14 @@ def get_prompt_set(set_id: int, db: SessionDep, _: ReaderUser):
 
 @router.post("/prompt-sets")
 def create_prompt_set(body: PromptSetIn, db: SessionDep, user: TesterUser):
-    prompt_set = PromptSet(name=body.name, description=body.description, prompts=body.prompts, created_by=user.username)
+    checked_pictures(db, body.prompt_images)
+    prompt_set = PromptSet(
+        name=body.name,
+        description=body.description,
+        prompts=body.prompts,
+        prompt_images=body.prompt_images,
+        created_by=user.username,
+    )
     db.add(prompt_set)
     commit(db, "prompt set")
     return set_out(prompt_set, [], full=True)
@@ -1010,7 +1111,9 @@ def create_prompt_set(body: PromptSetIn, db: SessionDep, user: TesterUser):
 def update_prompt_set(set_id: int, body: PromptSetIn, db: SessionDep, _: TesterUser):
     """Suites that use this set get the new prompts for their next runs; past runs keep theirs."""
     prompt_set = editable_set(db, set_id)
+    checked_pictures(db, body.prompt_images)
     prompt_set.name, prompt_set.description, prompt_set.prompts = body.name, body.description, body.prompts
+    prompt_set.prompt_images = body.prompt_images
     commit(db, "prompt set")
     return set_out(prompt_set, suites_using(db).get(prompt_set.id, []), full=True)
 
@@ -1021,7 +1124,11 @@ def clone_prompt_set(set_id: int, db: SessionDep, user: TesterUser):
     source = get_or_404(db, PromptSet, set_id)
     name = copy_name(source.name, set(db.scalars(select(PromptSet.name))))
     copy = PromptSet(
-        name=name, description=source.description, prompts=list(source.prompts or []), created_by=user.username
+        name=name,
+        description=source.description,
+        prompts=list(source.prompts or []),
+        prompt_images=list(source.prompt_images or []),
+        created_by=user.username,
     )
     db.add(copy)
     commit(db, "prompt set")
@@ -1039,6 +1146,65 @@ def delete_prompt_set(set_id: int, db: SessionDep, _: AdminUser):
     db.delete(prompt_set)
     db.commit()
     return {"ok": True}
+
+
+def checked_pictures(db: Session, prompt_images: list[list[int]]) -> None:
+    try:
+        pictures_module.check_set_pictures(db, prompt_images)
+    except pictures_module.PictureError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+# ------------------------------------------------------------------ pictures on prompts
+
+
+@router.post("/pictures")
+async def upload_picture(request: Request, db: SessionDep, _: TesterUser):
+    """One picture for a prompt (the body is the file itself, JPEG, PNG or WebP). The same picture
+    uploaded twice is stored once. It is kept once a prompt set uses it; an unused one is removed by
+    the hourly clean-up after a day."""
+    data = await limited_body(request, pictures_module.MAX_BYTES)
+    try:
+        found = await asyncio.to_thread(pictures_module.checked, data)  # reading the file is the slow part
+        picture = pictures_module.store(db, data, found)
+    except pictures_module.PictureError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    db.commit()
+    return pictures_module.picture_out(picture)
+
+
+async def limited_body(request: Request, max_bytes: int) -> bytes:
+    """The request body, refused with 413 as soon as it is bigger than max_bytes (also when the
+    sender gives no length)."""
+    too_big = HTTPException(413, f"A picture can be at most {max_bytes // (1024 * 1024)} MB")
+    if int(request.headers.get("content-length") or 0) > max_bytes:
+        raise too_big
+    data = bytearray()
+    async for chunk in request.stream():
+        data += chunk
+        if len(data) > max_bytes:
+            raise too_big
+    return bytes(data)
+
+
+@router.get("/pictures/{picture_id}")
+def get_picture(picture_id: int, db: SessionDep, _: ReaderUser):
+    picture = get_or_404(db, PromptImage, picture_id)
+    return Response(
+        picture.data,
+        media_type=picture.media_type,
+        headers={"Cache-Control": "private, max-age=86400"},  # nosniff: added to every answer (main.py)
+    )
+
+
+class PictureIds(BaseModel):
+    ids: list[int] = Field(max_length=20_000)
+
+
+@router.post("/pictures/info")
+def pictures_info(body: PictureIds, db: SessionDep, _: ReaderUser):
+    """Size and format of pictures by id (for the thumbnails' labels), without the pictures."""
+    return list(pictures_module.info(db, [body.ids]).values())
 
 
 # ------------------------------------------------------------------ system prompts
@@ -1087,9 +1253,8 @@ def suites_using_system_prompts(db: Session) -> dict[int, list[dict]]:
 
 @router.get("/system-prompts")
 def list_system_prompts(db: SessionDep, _: ReaderUser):
-    # Built-in ones first, then the user's own by name.
     usage = suites_using_system_prompts(db)
-    rows = db.scalars(select(SystemPrompt).order_by(SystemPrompt.locked, SystemPrompt.name)).all()
+    rows = listed_order(db.scalars(select(SystemPrompt)).all())
     return [system_prompt_out(s, usage.get(s.id, [])) for s in rows]
 
 
@@ -1202,7 +1367,7 @@ class SuiteConfig(BaseModel):
     concurrency_levels: list[int] = Field([1, 2, 4, 8], min_length=1, max_length=20)
     # prompts = each prompt once; per_stream = each prompt once per concurrent request
     # (prompts x concurrency); requests = a fixed number; duration = a fixed time.
-    load_mode: Literal["prompts", "per_stream", "requests", "duration"] = "prompts"
+    load_mode: Literal["prompts", "per_stream", "requests", "duration"] = "duration"
     requests_per_level: int = Field(20, ge=1, le=100000)  # used when load_mode = requests
     # A fixed number as a concurrency multiplier: each level sends factor x its concurrency,
     # at least requests_min (engines.requests_for_level). None = the number was typed in
@@ -1210,7 +1375,7 @@ class SuiteConfig(BaseModel):
     requests_factor: float | None = Field(None, ge=0.1, le=1000)
     # The multiplier never gives fewer than this; None = the number of prompts (the default).
     requests_min: int | None = Field(None, ge=1, le=100000)
-    duration_seconds: int = Field(30, ge=1, le=3600)  # used when load_mode = duration
+    duration_seconds: int = Field(120, ge=1, le=3600)  # used when load_mode = duration
     # Fixed time, when the time is up: "finish" = running requests finish or time out (AIPerf
     # waits up to the request timeout), "cancel" = they are cancelled and left out of the
     # results. GuideLLM always cancels (engines.duration_end).
@@ -1280,6 +1445,16 @@ class SuiteConfig(BaseModel):
             return {**data, "system_prompt_source": system_prompt_source_of(data)}
         return data
 
+    @model_validator(mode="before")
+    @classmethod
+    def own_prompts_unused_with_sets(cls, data: Any) -> Any:
+        """With prompt sets the server fills in their texts (resolve_prompts), so prompts sent along (the suite
+        window sends one stand-in per set prompt, an edited suite its resolved texts) are dropped unchecked:
+        a few big sets must not hit the limit for typed prompts."""
+        if isinstance(data, dict) and data.get("prompt_source") == "saved":
+            return {**data, "prompts": []}
+        return data
+
     @model_validator(mode="after")
     def system_prompt_chosen(self):
         if self.system_prompt_source == "saved" and not self.system_prompt_id:
@@ -1321,6 +1496,7 @@ class KvCacheDefaultsIn(BaseModel):
 class SuiteDefaultsIn(BaseModel):
     """Starting values of the "New suite" form (Settings -> Suite defaults)."""
 
+    load_type: Literal["concurrency", "kv_cache"] = "concurrency"
     engine: Literal["guidellm", "aiperf"]
     max_tokens: int = Field(ge=1, le=32768)
     concurrency_levels: list[int] = Field(min_length=1, max_length=20)
@@ -1355,6 +1531,7 @@ def storage_out(db: Session) -> dict:
         "database_size_bytes": storage.database_size_bytes(db),
         "database_version": database_version(db),  # 0001-0007, then the app version of each update
         "counts": storage.detail_counts(db),
+        "pictures": dict(zip(("count", "bytes"), pictures_module.total_size(db), strict=True)),
     }
 
 
@@ -1474,6 +1651,12 @@ def suite_config(body_config: "SuiteConfig", db: Session) -> dict:
         if missing:
             raise HTTPException(400, f"Prompt set(s) {missing} no longer exist")
         config = resolve_prompts(db, config)
+    if config.get("prompt_images") and config["api_mode"] != "chat":
+        raise HTTPException(
+            400,
+            "These prompts have pictures, which only Chat completions can send. "
+            "Choose Chat completions as the API, or prompt sets without pictures.",
+        )
     return config
 
 
@@ -1488,14 +1671,21 @@ def list_engines(_: ReaderUser):
 
 @router.get("/suites")
 def list_suites(db: SessionDep, _: ReaderUser, brief: bool = False):
-    # The user's suites by name, then the built-in ones. brief=true (the lists in the browser): the
-    # prompt texts are left out and only counted; GET /suites/{id} gives one suite in full.
-    suites = [suite_out(s, db) for s in db.scalars(select(Suite).order_by(Suite.locked, Suite.name))]
+    # brief=true (the lists in the browser): the prompt texts are left out and only counted; GET /suites/{id}
+    # gives one suite in full.
+    suites = [suite_out(s, db) for s in listed_order(db.scalars(select(Suite)).all())]
     return [brief_suite(s) for s in suites] if brief else suites
 
 
 def brief_suite(suite: dict) -> dict:
-    config = {**suite["config"], "prompts": [], "prompt_count": len(suite["config"].get("prompts") or [])}
+    full = suite["config"]
+    config = {
+        **full,
+        "prompts": [],
+        "prompt_count": len(full.get("prompts") or []),
+        "prompt_images": [],
+        "picture_count": sum(len(ids) for ids in full.get("prompt_images") or []),
+    }
     return {**suite, "config": config}
 
 
@@ -1565,11 +1755,15 @@ def attachment(filename: str) -> dict:
     return {"Content-Disposition": f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(filename)}"}
 
 
-def prompt_file_response(engine: str, config: dict, concurrency: int, repetition: int) -> Response:
+def prompt_file_response(db: Session, engine: str, config: dict, concurrency: int, repetition: int) -> Response:
     """prompts.jsonl of one level and repetition as a download: real tags and the random order,
-    made in memory now and never saved; the same settings and choice always give the same file."""
+    made now and never saved; the same settings and choice always give the same file. With
+    pictures: a .zip with the prompt files and the pictures (engines.stage_zip)."""
     level = f"{concurrency}-unique" if engines.is_cache_test(config) else f"level-{concurrency}"
-    name = f"prompts-{level}-repetition-{repetition}.jsonl"
+    name = f"prompts-{level}-repetition-{repetition}"
+    if config.get("prompt_images"):
+        return prompt_zip_response(db, engine, config, concurrency, repetition, name + ".zip")
+    name += ".jsonl"
     return Response(
         engines.stage_file(engine, config, concurrency, repetition),
         media_type="application/jsonl",
@@ -1577,11 +1771,35 @@ def prompt_file_response(engine: str, config: dict, concurrency: int, repetition
     )
 
 
+def prompt_zip_response(
+    db: Session, engine: str, config: dict, concurrency: int, repetition: int, name: str
+) -> FileResponse:
+    wanted = pictures_module.ids_of(config["prompt_images"])
+    rows = db.execute(
+        select(PromptImage.id, PromptImage.data, PromptImage.media_type).where(PromptImage.id.in_(wanted))
+    )
+    picture_data = {row.id: (row.data, row.media_type) for row in rows}
+    missing = sorted(wanted - set(picture_data))
+    if missing:
+        raise HTTPException(400, f"Picture(s) {missing} no longer exist")
+    try:
+        archive = engines.stage_zip(engine, config, concurrency, repetition, picture_data)
+    except ValueError as error:  # the unique copies would pass the size limit
+        raise HTTPException(400, str(error)) from error
+    folder = archive.parent
+    return FileResponse(
+        archive,
+        media_type="application/zip",
+        headers=attachment(name),
+        background=BackgroundTask(shutil.rmtree, folder, ignore_errors=True),
+    )
+
+
 @router.post("/suites/command-file")
 def suite_command_file(body: CommandPreviewIn, db: SessionDep, _: TesterUser):
     """The whole prompts.jsonl of one level and repetition for these settings (Show command)."""
     config = suite_config(body.config, db)
-    return prompt_file_response(config["engine"], config, body.concurrency, body.repetition)
+    return prompt_file_response(db, config["engine"], config, body.concurrency, body.repetition)
 
 
 @router.post("/suites/command-preview")
@@ -1595,13 +1813,35 @@ def suite_command_preview(body: CommandPreviewIn, db: SessionDep, _: TesterUser)
         base_url, model, api_key = "http://YOUR_SERVER:8000/v1", "YOUR_MODEL", "YOUR_API_KEY"
     # A plain def runs in a worker thread, so a big prompt file does not stall other requests.
     return asyncio.run(
-        engines.preview_command(config["engine"], config, model, base_url, api_key, body.concurrency, body.repetition)
+        engines.preview_command(
+            config["engine"],
+            config,
+            model,
+            base_url,
+            api_key,
+            body.concurrency,
+            body.repetition,
+            picture_types={
+                i: p["media_type"] for i, p in pictures_module.info(db, config.get("prompt_images")).items()
+            },
+        )
     )
 
 
 @router.delete("/suites/{suite_id}")
 def delete_suite(suite_id: int, db: SessionDep, _: AdminUser):
-    db.delete(editable_suite(db, suite_id))
+    suite = editable_suite(db, suite_id)
+    # Planned tests that can still start (planned or paused) need the suite; finished ones keep its name.
+    waiting = [
+        t.name
+        for t in db.scalars(select(Schedule).where(Schedule.suite_id == suite_id))
+        if schedule_state(t) in ("planned", "paused")
+    ]
+    if waiting:
+        raise HTTPException(
+            409, f"Used by planned test(s): {', '.join(waiting)}. Choose another suite there or delete them first."
+        )
+    db.delete(suite)
     db.commit()
     return {"ok": True}
 
@@ -1763,8 +2003,10 @@ def live_for(run: Run, sees_tasks: bool) -> dict | None:
     return {**live, "text": f"Task: {tool}"}  # the command line stays hidden from readers
 
 
-def run_out(run: Run, detail: bool = False, sees_tasks: bool = True) -> dict:
-    """sees_tasks: False for readers (task commands, YAML and output are left out)."""
+def run_out(run: Run, detail: bool = False, sees_tasks: bool = True, settings: dict | None = None) -> dict:
+    """sees_tasks: False for readers (task commands, YAML and output are left out). settings: the few
+    copied suite settings the list shows (LIST_SETTINGS), when the list did not load the whole copy."""
+    config = run.config if settings is None else settings
     out = {
         "id": run.id,
         "name": run.name,
@@ -1773,16 +2015,16 @@ def run_out(run: Run, detail: bool = False, sees_tasks: bool = True) -> dict:
         "error": run.error,
         "suite_id": run.suite_id,
         "suite_name": run.suite_name,
-        "load_type": (run.config or {}).get("load_type", "concurrency"),  # Runs list "Load type" column
-        "load_mode": (run.config or {}).get("load_mode"),  # ... "Concurrency (Each prompt once)"
+        "load_type": (config or {}).get("load_type", "concurrency"),  # Runs list "Load type" column
+        "load_mode": (config or {}).get("load_mode"),  # ... "Concurrency (Each prompt once)"
         "endpoint_id": run.endpoint_id,
         "endpoint_name": run.endpoint_name,
         "endpoint_url": run.endpoint_url,
         "model": run.model,
         "variant": run.variant or "",
         "group_id": run.group_id,
-        "engine": run.config.get("engine", "builtin"),
-        "engine_label": engines.engine_label(run.config),
+        "engine": (config or {}).get("engine", "builtin"),
+        "engine_label": engines.engine_label(config),
         "created_by": run.created_by,
         "created_at": iso(run.created_at),
         "started_at": iso(run.started_at),
@@ -1895,11 +2137,23 @@ def sees_tasks(user: User) -> bool:
     return effective_role(user) in ("tester", "admin")
 
 
+# The copied suite settings the Runs list shows. The rest of the copy (prompt texts too, up to many MB
+# per run) is not read for the list.
+LIST_SETTINGS = ("engine", "load_type", "load_mode")
+NOT_IN_LIST = (Run.config, Run.tasks_before, Run.tasks_after, Run.task_results, Run.entry_fields)
+
+
 @router.get("/runs")
 def list_runs(db: SessionDep, user: ReaderUser):
     # Every run: the list pages, sorts and filters in the browser, over all runs.
     shown = sees_tasks(user)
-    return [run_out(r, sees_tasks=shown) for r in db.scalars(select(Run).order_by(Run.id.desc()))]
+    picked = [Run.config[key].as_string().label(key) for key in LIST_SETTINGS]
+    rows = db.execute(select(Run, *picked).options(*(defer(c) for c in NOT_IN_LIST)).order_by(Run.id.desc()))
+    return [run_out(row.Run, sees_tasks=shown, settings=list_settings(row)) for row in rows]
+
+
+def list_settings(row) -> dict:
+    return {key: getattr(row, key) for key in LIST_SETTINGS if getattr(row, key) is not None}
 
 
 class RunStart(RunCreate):
@@ -1908,9 +2162,8 @@ class RunStart(RunCreate):
     save_only: bool = False
 
 
-@router.post("/runs")
-def create_runs(body: RunStart, db: SessionDep, user: TesterUser):
-    """Start a suite on the endpoint list: one queued run per entry (or saved, see save_only)."""
+def new_runs(db: Session, body: RunStart, user: User) -> list[Run]:
+    """The runs of a New run window, queued or saved (save_only), added but not yet committed."""
     suite = get_or_404(db, Suite, body.suite_id)
     tools_allowed_or_403(db, user, tool_access.entry_tasks(body.entries))
     try:
@@ -1929,8 +2182,48 @@ def create_runs(body: RunStart, db: SessionDep, user: TesterUser):
     if body.save_only:
         for run in runs:
             run.status = "saved"
+    return runs
+
+
+@router.post("/runs")
+def create_runs(body: RunStart, db: SessionDep, user: TesterUser):
+    """Start a suite on the endpoint list: one queued run per entry (or saved, see save_only)."""
+    runs = new_runs(db, body, user)
     db.commit()
     return [run_out(r) for r in runs]
+
+
+@router.put("/runs/{run_id}/saved")
+def replace_saved_run(run_id: int, body: RunStart, db: SessionDep, user: TesterUser):
+    """Edit a run saved for later (or its set): the edited New run window replaces its runs, saved
+    again or queued (save_only). They keep the old run numbers in order (owner, 2026-12-03); extra
+    lines get new ones, and numbers left over when there are fewer lines are not given out again.
+    Testers edit the saved runs they made; admins any."""
+    old = runs_of_test(db, get_or_404(db, Run, run_id))
+    if any(r.status != "saved" for r in old):
+        raise HTTPException(409, "Only a run saved for later that has not started can be edited")
+    if effective_role(user) != "admin" and any(r.created_by != user.username for r in old):
+        raise HTTPException(403, "Testers can edit only the saved runs they made")
+    runs = new_runs(db, body, user)
+    old_ids = [r.id for r in old]
+    for r in old:  # never started: no stages, results or readings to remove
+        db.delete(r)
+    db.flush()  # the old rows go first, so their numbers are free for the new ones
+    keep_run_numbers(db, runs, old_ids)
+    db.commit()
+    return [run_out(r) for r in runs]
+
+
+def keep_run_numbers(db: Session, runs: list[Run], old_ids: list[int]) -> None:
+    """Give the new runs of an edited saved set the old run numbers, in order. Nothing points to the
+    new runs yet (they were just made), so only their own id and the set's group_id change."""
+    for run, old_id in zip(runs, old_ids, strict=False):
+        run.id = old_id
+    db.flush()
+    if len(runs) > 1:
+        for run in runs:
+            run.group_id = runs[0].id
+        db.flush()
 
 
 @router.post("/runs/{run_id}/start")
@@ -1950,10 +2243,10 @@ def start_saved_run(run_id: int, db: SessionDep, user: TesterUser):
 
 
 @router.get("/runs/{run_id}/clone")
-def clone_run(run_id: int, db: SessionDep, _: TesterUser):
+def clone_run(run_id: int, db: SessionDep, _: TesterUser, edit: bool = False):
     """What the New run window needs to start a copy of this run (or of its whole set): the name with
-    " - clone", the suite, the notes and every line in order (endpoint, label, kwargs, pauses).
-    Nothing is started; the window opens filled in."""
+    " - clone" (edit: the name as it is, for editing a saved run), the suite, the notes and every line
+    in order (endpoint, label, kwargs, pauses). Nothing is started; the window opens filled in."""
     run = get_or_404(db, Run, run_id)
     runs = runs_of_test(db, run)
     suite = db.get(Suite, run.suite_id) if run.suite_id else None
@@ -1989,7 +2282,7 @@ def clone_run(run_id: int, db: SessionDep, _: TesterUser):
                 "tasks_after": member.tasks_after or [],
             }
         )
-    suffix = " - clone"
+    suffix = "" if edit else " - clone"
     return {
         "name": run.name[: NAME_MAX - len(suffix)].rstrip() + suffix,
         "suite_id": suite.id if suite else None,
@@ -2094,6 +2387,19 @@ class SchedulePatch(BaseModel):
     enabled: bool
 
 
+def schedule_state(s: Schedule) -> str:
+    if s.enabled:
+        return "planned"
+    if s.last_error.startswith("Skipped"):
+        # A skipped one-off is finished; a skipped repeating test that is off was paused by someone.
+        return "skipped" if s.repeat == "once" else "paused"
+    if s.last_error:
+        return "failed"
+    if s.repeat == "once" and s.last_run_at:
+        return "done"
+    return "paused"
+
+
 def schedule_out(s: Schedule, db: Session) -> dict:
     suite = db.get(Suite, s.suite_id) if s.suite_id else None
     # One name per entry of the endpoint list, with its label: "Qwen3 · Thinking off".
@@ -2104,17 +2410,6 @@ def schedule_out(s: Schedule, db: Session) -> dict:
         for e in entries
         if e["endpoint_id"] in by_id
     ]
-    if s.enabled:
-        state = "planned"
-    elif s.last_error.startswith("Skipped"):
-        # A skipped one-off is finished; a skipped repeating test that is off was paused by someone.
-        state = "skipped" if s.repeat == "once" else "paused"
-    elif s.last_error:
-        state = "failed"
-    elif s.repeat == "once" and s.last_run_at:
-        state = "done"
-    else:
-        state = "paused"
     return {
         "id": s.id,
         "name": s.name,
@@ -2130,7 +2425,7 @@ def schedule_out(s: Schedule, db: Session) -> dict:
         "repeat": s.repeat,
         "cron": s.cron or "",
         "enabled": s.enabled,
-        "state": state,
+        "state": schedule_state(s),
         "created_by": s.created_by,
         "last_run_at": iso(s.last_run_at),
         "last_run_ids": s.last_run_ids or [],
@@ -2314,7 +2609,7 @@ def run_prompts_file(
     concurrency = (
         concurrency or reproduce.get("level") or reproduce.get("concurrency") or engines.stage_levels(run.config)[0]
     )
-    return prompt_file_response(run.config["engine"], run.config, concurrency, repetition)
+    return prompt_file_response(db, run.config["engine"], run.config, concurrency, repetition)
 
 
 @router.get("/runs/{run_id}/export")

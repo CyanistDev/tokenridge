@@ -75,9 +75,11 @@ function OverviewTiles({ runs, agents }: { runs: Run[]; agents: AgentName[] | nu
         info="Agents that can take a test now (online or busy), of all agents that are not turned off."
         value={agents ? `${online.length} / ${usable.length}` : "–"}
         sub={
-          usable.length === online.length
-            ? "All usable agents are up"
-            : `${usable.length - online.length} offline or waiting for a token`
+          usable.length === 0
+            ? "No agents yet: add one in Settings → Agents"
+            : usable.length === online.length
+              ? "All usable agents are up"
+              : `${usable.length - online.length} offline or waiting for a token`
         }
       />
     </div>

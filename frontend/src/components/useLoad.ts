@@ -20,7 +20,9 @@ export function useLoad<T>(loader: () => Promise<T>, deps: unknown[], pollMs = 0
   const [ownError, setError] = useState("");
   useEffect(() => {
     if (query.isSuccess) setError("");
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- clears the error when a load finishes, which is when dataUpdatedAt changes
   }, [query.dataUpdatedAt]); // a fresh load clears it
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- refetch stays the same; the query object is new on every render
   const reload = useCallback(() => query.refetch().then(() => undefined), [query.refetch]);
   return {
     data: (query.data ?? null) as T | null,

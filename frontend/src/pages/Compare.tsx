@@ -94,6 +94,12 @@ type Metric = {
   info?: string;
 };
 
+// Chart cards by the number of levels (two per row at 1080p): from WIDE_CARD_LEVELS on, the
+// cards are wider (two per row on wide screens, one at 1280) so the number table fits; from FULL_ROW_LEVELS on,
+// a table is too wide even for that and the card takes the full row.
+const WIDE_CARD_LEVELS = 5;
+const FULL_ROW_LEVELS = 8;
+
 const stat = (level: Level | undefined, m: Metric): Stat | undefined => level?.[m.part ?? "metrics"]?.[m.key];
 const value = (level: Level | undefined, m: Metric): number | null => {
   const s = stat(level, m);
@@ -439,8 +445,8 @@ export function MetricCard({
   });
   if (!rows.some((row) => runs.some((run) => row[`r${run.id}`] !== undefined))) return null;
   return (
-    // Many levels need a wider card, so its number table fits without scrolling sideways (1080p).
-    <div className={"stack gap-0" + (levels.length >= 5 ? " span-row" : "")}>
+    // Very many levels need the full row, so the number table fits without scrolling sideways (1080p).
+    <div className={"stack gap-0" + (levels.length >= FULL_ROW_LEVELS ? " span-row" : "")}>
       <LineCard
         title={metric.label}
         info={metric.info}
@@ -825,7 +831,7 @@ export function ComparePage() {
                     <Info text={section.info} />
                   </h2>
                   {section.id === "server" && <ServerMetricsNote runs={runs} />}
-                  <div className="grid-2">
+                  <div className={"grid-2" + (levels.length >= WIDE_CARD_LEVELS ? " compare-wide" : "")}>
                     {section.metrics.map((metric) => (
                       <MetricCard
                         key={metric.key}

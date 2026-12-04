@@ -22,6 +22,7 @@ described once, typed, in api.SuiteConfig.
 
 import asyncio
 import hashlib
+import io
 import json
 import os
 import random
@@ -30,6 +31,7 @@ import shutil
 import tempfile
 import time
 import urllib.parse
+import zipfile
 from importlib import metadata
 from pathlib import Path
 
@@ -38,6 +40,15 @@ import certifi
 from . import stats, tool_process
 
 ENGINE_LABELS = {"guidellm": "GuideLLM", "aiperf": "NVIDIA AIPerf"}
+PICTURE_EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
+# GuideLLM 0.8.1 reads one picture per row of a data file (one picture column, no lists), but it reads
+# several data files side by side, row by row: picture 1 goes in prompts.jsonl, pictures 2-4 of the
+# same row in pictures-2.jsonl ... pictures-4.jsonl (an empty row sends none).
+GUIDELLM_MORE_PICTURES = "more_pictures"  # pictures 2-4 of a row, moved to their own files before GuideLLM reads it
+COPY_RETRIES = 100  # a copy that matches an earlier one gets up to this many more pixels changed
+# "Make each picture unique": the copies of one stage together may not be bigger than this (the agent's
+# /tmp can be in memory, as in the secure setup).
+UNIQUE_PICTURES_MAX_BYTES = 1024**3
 # Runs made by older versions may have used the app's own generator, which was removed.
 RETIRED_LABELS = {"builtin": "Built-in (retired)"}
 
@@ -176,7 +187,7 @@ def stage_concurrency(config: dict, level: int) -> int:
 def cache_stage_config(config: dict, count: int) -> dict:
     """The settings one count of a cache test runs with: the prompts repeated up to `count`,
     each prompt once, always tagged."""
-    prompts = config["prompts"]
+    prompts, pictures = config["prompts"], config.get("prompt_images")
     repeated = [prompts[i % len(prompts)] for i in range(count)]
     if sum(len(p) for p in repeated) > TAGGED_MAX_CHARS:
         raise ValueError(
@@ -186,6 +197,7 @@ def cache_stage_config(config: dict, count: int) -> dict:
     return {
         **config,
         "prompts": repeated,
+        **({"prompt_images": [pictures[i % len(prompts)] for i in range(count)]} if pictures else {}),
         "load_mode": "prompts",
         "unique_prompts": True,
         "tags_per_level": False,
@@ -306,22 +318,61 @@ def sends_system_prompt(config: dict) -> bool:
     return bool(config["system_prompt"]) and config["api_mode"] == "chat"
 
 
-def guidellm_row(config: dict, text: str) -> str:
+def guidellm_row(config: dict, text: str, pictures: list[str] = ()) -> str:
     """One line of GuideLLM's prompts.jsonl: the system prompt goes in front of the (tagged) prompt,
-    untagged, so the server can cache it."""
+    untagged, so the server can cache it. Pictures: the first in "image", the others for their own
+    files (guidellm_picture_files)."""
     row = {"prompt": text}
     if sends_system_prompt(config):
         row["system_prompt"] = config["system_prompt"]
+    if pictures:
+        row["image"] = pictures[0]
+    if len(pictures) > 1:
+        row[GUIDELLM_MORE_PICTURES] = list(pictures[1:])
     return json.dumps(row)
 
 
-def aiperf_row(config: dict, text: str) -> str:
+def guidellm_picture_file_count(config: dict) -> int:
+    """How many pictures-N.jsonl files GuideLLM gets next to prompts.jsonl (most pictures on a prompt - 1)."""
+    most = max((len(ids or []) for ids in config.get("prompt_images") or []), default=0)
+    return max(0, most - 1)
+
+
+def guidellm_picture_files(lines: list[str], count: int) -> tuple[list[str], list[list[str]]]:
+    """prompts.jsonl without the extra pictures, and the lines of pictures-2.jsonl ... (count files),
+    one row for every row of prompts.jsonl."""
+    if not count:
+        return lines, []
+    main, extra = [], [[] for _ in range(count)]
+    for line in lines:
+        row = json.loads(line)
+        more = row.pop(GUIDELLM_MORE_PICTURES, [])
+        main.append(json.dumps(row))
+        for place, file_lines in enumerate(extra):
+            file_lines.append(json.dumps({"image": more[place] if place < len(more) else None}))
+    return main, extra
+
+
+def aiperf_row(config: dict, text: str, pictures: list[str] = ()) -> str:
     """One line of AIPerf's prompts.jsonl. With a system prompt it is a one-question conversation whose
     first turn is the system prompt (AIPerf's multi_turn format sends it as the system message of the
-    request, untagged, like GuideLLM's system_prompt field); without one, its single_turn format."""
+    request, untagged, like GuideLLM's system_prompt field); without one, its single_turn format.
+    Pictures: the files in "images", next to the text."""
+    turn = {"text": text, **({"images": list(pictures)} if pictures else {})}
     if sends_system_prompt(config):
-        return json.dumps({"turns": [{"role": "system", "text": config["system_prompt"]}, {"text": text}]})
-    return json.dumps({"text": text})
+        return json.dumps({"turns": [{"role": "system", "text": config["system_prompt"]}, turn]})
+    return json.dumps(turn)
+
+
+def row_pictures(config: dict, row: int) -> list[int]:
+    """The picture ids of one row of a prompt file (rows go round the prompt list)."""
+    pictures = config.get("prompt_images")
+    return list(pictures[row % len(config["prompts"])] or []) if pictures else []
+
+
+def picture_placeholder(row: int, picture_ids: list[int]) -> list[str]:
+    """Picture names for Show command (the agent writes the real files)."""
+    return [f"picture-{picture_id}" for picture_id in picture_ids]
 
 
 def aiperf_dataset_type(config: dict) -> str:
@@ -335,6 +386,7 @@ def prompt_file_lines(
     tagged: list[str] | None = None,
     limit: int | None = None,
     rng: random.Random | None = None,
+    picture_files=None,
 ) -> tuple[list[str], int]:
     """The lines of prompts.jsonl for one stage, and how many there are in total.
 
@@ -342,26 +394,31 @@ def prompt_file_lines(
     Download, which makes them for one stage) tagged prompts get [xxxxxx]: the real tags are never saved.
     limit = build only the first lines (Show command), the total is still the full count.
     rng = shuffle the order (a running stage with "Randomized prompt order"); Show command keeps
-    the list order, because every stage gets a new random order."""
+    the list order, because every stage gets a new random order.
+    picture_files(row, picture ids) = the files of one row's pictures (the agent); Show command
+    names them picture-<id>."""
     prompts = config["prompts"]
     if tagged is not None:
-        total, text_at = len(tagged), tagged.__getitem__
+        total, text_of = len(tagged), tagged.__getitem__
     elif config.get("unique_prompts"):
         total = tagged_row_count(config)
-        text_at = lambda i: tag_prompt(TAG_PLACEHOLDER, prompts[i % len(prompts)])
+        text_of = lambda row: tag_prompt(TAG_PLACEHOLDER, prompts[row % len(prompts)])
     elif engine == "guidellm":
         total = stage_prompt_rows(config, concurrency)  # repeated until one row per request
-        text_at = lambda i: prompts[i % len(prompts)]
+        text_of = lambda row: prompts[row % len(prompts)]
     else:
-        total, text_at = len(prompts), prompts.__getitem__  # AIPerf repeats the file by itself
-    if rng is not None and config.get("random_order"):
-        order = stage_order(total, len(prompts), rng)
-        text_in_order = text_at
-        text_at = lambda i: text_in_order(order[i])
+        total, text_of = len(prompts), prompts.__getitem__  # AIPerf repeats the file by itself
+    order = stage_order(total, len(prompts), rng) if rng is not None and config.get("random_order") else None
+    files_of = picture_files or picture_placeholder
+    make_row = guidellm_row if engine == "guidellm" else aiperf_row
+
+    def line(i: int) -> str:
+        row = order[i] if order else i
+        picture_ids = row_pictures(config, row)
+        return make_row(config, text_of(row), files_of(row, picture_ids) if picture_ids else [])
+
     count = total if limit is None else min(limit, total)
-    if engine == "guidellm":
-        return [guidellm_row(config, text_at(i)) for i in range(count)], total
-    return [aiperf_row(config, text_at(i)) for i in range(count)], total
+    return [line(i) for i in range(count)], total
 
 
 def stage_file(engine: str, config: dict, concurrency: int, repetition: int) -> str:
@@ -372,6 +429,45 @@ def stage_file(engine: str, config: dict, concurrency: int, repetition: int) -> 
     ctx.set_stage(repetition, concurrency)
     lines, _ = ctx.stage_lines(engine, stage_concurrency(config, concurrency))
     return "".join(line + "\n" for line in lines)
+
+
+def stage_zip(
+    engine: str, config: dict, concurrency: int, repetition: int, picture_data: dict[int, tuple[bytes, str]]
+) -> Path:
+    """The prompt files of one stage with their pictures, as a .zip for Show command's Download (a suite
+    with pictures): the same files the engine gets, with paths relative to the folder it is unzipped
+    in (prompts.jsonl, pictures-2.jsonl ..., pictures/). With "Avoid prefix-cache hits" the pictures are
+    the stage's one-pixel copies, the same as the agent makes. Returns the zip in a temporary folder
+    that the caller removes. picture_data = picture id -> (bytes, media type)."""
+    work = Path(tempfile.mkdtemp(prefix="download-"))
+    files = work / "files"
+    (files / "pictures").mkdir(parents=True)
+    originals = work / "originals"
+    originals.mkdir()
+    ctx = StageContext(config, "", "", "", True, "", lambda: False, seed=download_seed(config))
+    ctx.set_stage(repetition, concurrency)
+    # Without copies the files point to the pictures themselves, so those go in the zip.
+    picture_folder = originals if ctx.unique_pictures() else files / "pictures"
+    for picture_id, (data, media_type) in picture_data.items():
+        ctx.picture_paths[picture_id] = write_picture(picture_folder, picture_id, data, media_type)
+    write_prompt_file(ctx, engine, stage_concurrency(config, concurrency), files)
+    relative_files(files)
+    archive = work / "prompts.zip"
+    with zipfile.ZipFile(archive, "w") as zip_file:
+        for path in sorted(files.rglob("*")):
+            if path.is_file():
+                # Pictures are compressed already; only the text files are worth compressing.
+                method = zipfile.ZIP_DEFLATED if path.suffix == ".jsonl" else zipfile.ZIP_STORED
+                zip_file.write(path, path.relative_to(files).as_posix(), compress_type=method)
+    return archive
+
+
+def relative_files(folder: Path) -> None:
+    """Make the picture paths in the .jsonl files of folder relative to it (pictures/12.jpg)."""
+    absolute = json.dumps(str(folder) + os.sep)[1:-1]
+    for path in folder.glob("*.jsonl"):
+        text = path.read_text(encoding="utf-8")
+        path.write_text(text.replace(absolute, ""), encoding="utf-8")
 
 
 def file_preview(lines: list[str], total: int | None = None) -> str:
@@ -444,10 +540,54 @@ def write_prompt_file(ctx: "StageContext", engine: str, concurrency: int, folder
     Show command (dry run) writes nothing: it only needs the count, and a big file would be slow."""
     if ctx.dry_run:
         return prompt_file_lines(engine, ctx.config, concurrency, limit=0)[1]
+    ctx.stage_folder, ctx.copies_bytes, ctx.copy_digests = folder, 0, set()
     lines, total = ctx.stage_lines(engine, concurrency)
-    with open(folder / "prompts.jsonl", "w", encoding="utf-8") as file:
-        file.write("".join(line + "\n" for line in lines))
+    extra = []
+    if engine == "guidellm":
+        lines, extra = guidellm_picture_files(lines, guidellm_picture_file_count(ctx.config))
+    files = [("prompts.jsonl", lines)] + [(f"pictures-{n}.jsonl", rows) for n, rows in enumerate(extra, 2)]
+    for name, file_lines in files:
+        with open(folder / name, "w", encoding="utf-8") as file:
+            file.write("".join(line + "\n" for line in file_lines))
     return total
+
+
+def write_picture(folder: Path, picture_id: int, data: bytes, media_type: str) -> Path:
+    """Save one of the run's pictures for the engines. WebP is saved as PNG: AIPerf reads only PNG and
+    JPEG (GuideLLM re-encodes every picture anyway)."""
+    from PIL import Image
+
+    path = folder / picture_file_name(picture_id, media_type)
+    if media_type.startswith("image/webp"):
+        with Image.open(io.BytesIO(data)) as picture:
+            picture.save(path, "PNG")
+    else:
+        path.write_bytes(data)
+    return path
+
+
+def picture_file_name(picture_id: int, media_type: str) -> str:
+    """The file name a picture gets for the engines and in the Download's .zip (WebP becomes PNG)."""
+    extension = PICTURE_EXTENSIONS.get(media_type.split(";")[0].strip(), "png")
+    return f"{picture_id}.{'png' if extension == 'webp' else extension}"
+
+
+def changed_pixel_copy(source: Path, target: Path, rng: random.Random, random_colour: bool = False) -> None:
+    """A copy of a picture with one pixel changed (inverted), so a server that remembers pictures by
+    their content treats it as new. Saved as JPEG (quality 90), as GuideLLM sends every picture anyway:
+    a stage can need thousands of copies, and PNG copies would be several times bigger."""
+    from PIL import Image
+
+    with Image.open(source) as original:
+        picture = original.convert("RGB")
+    x, y = rng.randrange(picture.width), rng.randrange(picture.height)
+    colour = (
+        tuple(rng.randrange(256) for _ in range(3))
+        if random_colour
+        else tuple(255 - c for c in picture.getpixel((x, y)))
+    )
+    picture.putpixel((x, y), colour)
+    picture.save(target, "JPEG", quality=90)
 
 
 # ------------------------------------------------------------------ running a stage
@@ -482,6 +622,11 @@ class StageContext:
         self.repetition, self.concurrency = 1, None
         self._tag_seed = None
         self.tagged = None  # "Avoid prefix-cache hits": tagged prompts of this stage
+        self.picture_paths: dict[int, Path] = {}  # the run's pictures, written by the agent
+        self.picture_types: dict[int, str] = {}  # Show command: picture id -> media type, for file names
+        self.stage_folder: Path | None = None  # where this stage's unique picture copies go
+        self.copies_bytes = 0  # their size so far
+        self.copy_digests: set[str] = set()  # their contents, so no two are the same
         self.set_stage(1, None)
 
     def set_stage(self, repetition: int, concurrency: int | None):
@@ -513,14 +658,85 @@ class StageContext:
                 if self.config.get("random_order")
                 else None
             )
-            return file_preview(
-                *prompt_file_lines(engine, self.config, concurrency, self.tagged, limit=PREVIEW_LINES, rng=rng)
+            lines, total = prompt_file_lines(
+                engine,
+                self.config,
+                concurrency,
+                self.tagged,
+                limit=PREVIEW_LINES,
+                rng=rng,
+                picture_files=self.preview_picture_files,
             )
-        return file_preview(*prompt_file_lines(engine, self.config, concurrency, limit=PREVIEW_LINES))
+        else:
+            lines, total = prompt_file_lines(
+                engine, self.config, concurrency, limit=PREVIEW_LINES, picture_files=self.preview_picture_files
+            )
+        if engine == "guidellm":
+            lines = guidellm_picture_files(lines, guidellm_picture_file_count(self.config))[0]
+        return file_preview(lines, total)
+
+    def preview_picture_files(self, row: int, picture_ids: list[int]) -> list[str]:
+        """The picture files of one row as the Download's .zip names them (stage_zip): pictures/<id>.jpg,
+        or with "Avoid prefix-cache hits" the row's copies, pictures/<row>-<place>.jpg."""
+        if self.unique_pictures():
+            return [f"pictures/{row}-{place}.jpg" for place in range(len(picture_ids))]
+        return [f"pictures/{self.picture_name(picture_id)}" for picture_id in picture_ids]
+
+    def picture_name(self, picture_id: int) -> str:
+        if picture_id in self.picture_paths:  # the agent: the file it saved
+            return self.picture_paths[picture_id].name
+        return picture_file_name(picture_id, self.picture_types.get(picture_id, "image/jpeg"))
 
     def stage_lines(self, engine: str, concurrency: int) -> tuple[list[str], int]:
         """The prompt file of this stage, as the engine gets it: tags and order made for this stage."""
-        return prompt_file_lines(engine, self.config, concurrency, self.tagged, rng=self.order_rng())
+        files = self.picture_files if self.picture_paths else None
+        return prompt_file_lines(
+            engine, self.config, concurrency, self.tagged, rng=self.order_rng(), picture_files=files
+        )
+
+    def unique_pictures(self) -> bool:
+        # The same switch as the tags: a tagged prompt gets its own picture copies.
+        return bool(self.config.get("unique_prompts"))
+
+    def picture_files(self, row: int, picture_ids: list[int]) -> list[str]:
+        """The files of one row's pictures: the run's own, or with "Avoid prefix-cache hits" a copy
+        per row with one pixel changed (seeded like the tags, so the same tag gets the same copy)."""
+        source_of = self.picture_paths.__getitem__
+        if not self.unique_pictures() or self.stage_folder is None:
+            return [str(self.picture_paths[picture_id]) for picture_id in picture_ids]
+        folder = self.stage_folder / "pictures"
+        folder.mkdir(exist_ok=True)
+        files = []
+        for place, picture_id in enumerate(picture_ids):
+            source = source_of(picture_id)
+            target = folder / f"{row}-{place}.jpg"
+            if not target.exists():
+                self.make_unique_copy(source, target, random.Random(f"{self._tag_seed}:picture:{row}:{place}"))
+                self.copies_bytes += target.stat().st_size
+                self.check_copies_size()
+            files.append(str(target))
+        return files
+
+    def make_unique_copy(self, source: Path, target: Path, rng: random.Random) -> None:
+        """A one-pixel copy that differs from every other copy of this stage: two copies can pick the
+        same pixel (often in a small picture), so a copy that matches one already made gets one more
+        pixel changed until it is new."""
+        changed_pixel_copy(source, target, rng)
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        for _ in range(COPY_RETRIES):
+            if digest not in self.copy_digests:
+                break
+            changed_pixel_copy(target, target, rng, random_colour=True)
+            digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        self.copy_digests.add(digest)
+
+    def check_copies_size(self) -> None:
+        if self.copies_bytes > UNIQUE_PICTURES_MAX_BYTES:
+            raise ValueError(
+                "The unique picture copies of this stage would take more than "
+                f"{UNIQUE_PICTURES_MAX_BYTES // 1024**3} GB: use smaller pictures, fewer requests per level, "
+                'or turn off "Avoid prefix-cache hits"'
+            )
 
     def record_reproduce(
         self,
@@ -547,7 +763,8 @@ class StageContext:
             "concurrency": concurrency,
             "level": self.concurrency or concurrency,  # a cache test: the count of unique prompts
             "install": f"pip install {engine}=={engine_version(engine)}",
-            "command": clean(" ".join([f"{k}={v}" for k, v in env.items()] + [shlex.quote(c) for c in command])),
+            "command": self.unzip_lines(self.concurrency or concurrency)
+            + clean(" ".join([f"{k}={v}" for k, v in env.items()] + [shlex.quote(c) for c in command])),
             "files": {name: clean(content) for name, content in files.items()},
             "note": (
                 (
@@ -561,6 +778,17 @@ class StageContext:
                 )
             ).strip(),
         }
+
+    def unzip_lines(self, level: int) -> str:
+        """Prompts with pictures: Download gives a .zip (stage_zip), unzipped before the command runs."""
+        if not self.config.get("prompt_images"):
+            return ""
+        name = f"{level}-unique" if is_cache_test(self.config) else f"level-{level}"
+        return (
+            "# These prompts have pictures: the Download next to prompts.jsonl gives a .zip with the prompt "
+            "files and a pictures folder. Unzip it here first.\n"
+            f"unzip -o prompts-{name}-repetition-{self.repetition}.zip\n"
+        )
 
     @property
     def request_body_extras(self) -> dict:
@@ -602,6 +830,40 @@ def log_tail(log_path: Path, api_key: str) -> str:
         log.seek(max(0, log.tell() - 4 * (LOG_TAIL + margin)))
         text = log.read().decode("utf-8", errors="replace")
     return hide_key(text, api_key)[-LOG_TAIL:]
+
+
+# When GuideLLM's workers cannot start, the end of its output says only "Worker process group startup
+# failed: error_event is set"; each worker's reason (a failed /health call, a worker that died) is printed
+# well before that end. Such lines are put in front of the kept end (run #140, 2026-11-23).
+CAUSE_MARKS = ("Backend validation request failed", "died unexpectedly", "httpx.HTTPStatusError", "httpx.ConnectError")
+CAUSE_SEARCH_BYTES = 256_000
+CAUSE_MAX = 450
+
+
+def failure_text(log_path: Path, api_key: str) -> str:
+    """The end of a failed tool's output, with the lines that say why in front when the end lacks them."""
+    tail = log_tail(log_path, api_key)
+    missing = [line for line in cause_lines(log_path, api_key) if line not in tail]
+    if not missing:
+        return tail
+    causes = " | ".join(missing)[:CAUSE_MAX]
+    return f"Why: {causes}. Last output: {tail[-(LOG_TAIL - CAUSE_MAX) :]}"
+
+
+def cause_lines(log_path: Path, api_key: str) -> list[str]:
+    with open(log_path, "rb") as log:
+        size = log.seek(0, os.SEEK_END)
+        log.seek(max(0, size - CAUSE_SEARCH_BYTES))
+        text = log.read().decode("utf-8", errors="replace")
+    if size > CAUSE_SEARCH_BYTES:  # read from the middle: its first line may start halfway
+        text = text.split("\n", 1)[-1]
+    text = hide_key(text, api_key)
+    found = [
+        line.strip()
+        for line in text.splitlines()
+        if any(mark in line for mark in CAUSE_MARKS) and "encountered an error" not in line  # repeats
+    ]
+    return [line.removeprefix("RuntimeError: ") for line in dict.fromkeys(found)]
 
 
 def tool_limit_s(config: dict) -> float | None:
@@ -653,7 +915,7 @@ async def run_tool(
         finally:
             await tool_process.stop_all(started)
             waiter.cancel()
-    tail = log_tail(log_path, ctx.api_key)
+    tail = failure_text(log_path, ctx.api_key)
     if stuck and not ctx.is_cancelled():
         raise RuntimeError(
             f"{command[0]} did not end and was stopped after {limit_s / 60:.0f} minutes, "
@@ -724,7 +986,11 @@ async def run_guidellm(ctx: StageContext, concurrency: int, folder: Path) -> tup
         "spec": {
             "backend": backend,
             "profile": profile,
-            "data": [{"kind": "json_file", "path": str(folder / "prompts.jsonl")}],
+            "data": [{"kind": "json_file", "path": str(folder / "prompts.jsonl")}]
+            + [
+                {"kind": "json_file", "path": str(folder / f"pictures-{n}.jsonl")}
+                for n in range(2, 2 + guidellm_picture_file_count(config))
+            ],
             "constraints": [constraint],
         }
     }
@@ -958,10 +1224,13 @@ async def run_aiperf(ctx: StageContext, concurrency: int, folder: Path) -> tuple
         return (report.get(key) or {}).get("avg", default)
 
     ok = sum(1 for row in rows if row["ok"])
+    # AIPerf drops the requests it cancels at the time limit without a record, so their count is unknown.
+    cut_unknown = config["load_mode"] == "duration" and duration_end(config) == "cancel"
     metrics = {
         "requests": len(rows),
         "ok": ok,
         "errors": len(rows) - ok,
+        "cancelled_at_end": None if cut_unknown else 0,
         "duration_s": avg("benchmark_duration"),
         "requests_per_s": avg("request_throughput"),
         "output_tokens_per_s": avg("output_token_throughput"),
@@ -988,7 +1257,14 @@ ADAPTERS = {"guidellm": run_guidellm, "aiperf": run_aiperf}
 
 
 async def preview_command(
-    engine: str, config: dict, model: str, base_url: str, api_key: str, concurrency: int, repetition: int = 1
+    engine: str,
+    config: dict,
+    model: str,
+    base_url: str,
+    api_key: str,
+    concurrency: int,
+    repetition: int = 1,
+    picture_types: dict[int, str] | None = None,
 ) -> dict:
     """The exact command and files the engine would get for one stage (level and repetition), without
     running it. Its prompts.jsonl preview has the same tags and order as that stage's Download (the
@@ -997,9 +1273,11 @@ async def preview_command(
     try:
         ctx = StageContext(config, model, base_url, api_key, True, "", lambda: False, seed=download_seed(config))
         ctx.dry_run = True
+        ctx.picture_types = picture_types or {}
         ctx.set_stage(repetition, concurrency)  # a cache test: concurrency = the count of unique prompts
         await ADAPTERS[engine](ctx, stage_concurrency(config, concurrency), folder)
-        return {**ctx.reproduce, "system_prompt": system_prompt_note(config, engine)}
+        pictures = bool(config.get("prompt_images"))  # Download gives a .zip with the pictures
+        return {**ctx.reproduce, "system_prompt": system_prompt_note(config, engine), "pictures": pictures}
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
