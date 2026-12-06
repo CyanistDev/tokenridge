@@ -22,8 +22,8 @@ from sqlalchemy import (
     TypeDecorator,
     create_engine,
     event,
-    select,
 )
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 from . import secret_box
@@ -50,7 +50,8 @@ if IS_SQLITE:
 SessionLocal = sessionmaker(engine, expire_on_commit=False)
 
 
-def get_db():
+async def get_db():
+    # async: closing the session (its connection back to the pool) never waits for a worker thread.
     db = SessionLocal()
     try:
         yield db
@@ -442,6 +443,45 @@ class MetricSample(Base):
     data: Mapped[dict] = mapped_column(JSON)
 
 
+# How often finished runs were added, changed or deleted in this app process (the Runs list keeps its finished
+# runs' part until this changes). Counted after the commit, so a list made in between never keeps old values.
+FINISHED = ("completed", "failed", "cancelled")
+runs_changed = [0]
+
+
+def _touches_runs(statement) -> bool:
+    return getattr(getattr(statement, "table", None), "name", "") == "runs"
+
+
+@event.listens_for(Session, "after_flush")
+def _note_run_changes(session, _flush_context) -> None:
+    # A run that starts or reports does not change the finished part; one that ends, or a finished one, does.
+    # The status is read from what is loaded (no database read during a save); not loaded counts as a change.
+    changed = (*session.new, *session.dirty)
+    # Deleting an endpoint, agent or suite clears its id on old runs in the database (ON DELETE SET NULL).
+    if any(isinstance(item, (Run, Endpoint, Agent, Suite)) for item in session.deleted) or any(
+        isinstance(item, Run) and sa_inspect(item).dict.get("status", FINISHED[0]) in FINISHED for item in changed
+    ):
+        session.info["runs_changed"] = True
+
+
+@event.listens_for(Session, "do_orm_execute")
+def _note_run_statements(state) -> None:
+    if (state.is_update or state.is_delete or state.is_insert) and _touches_runs(state.statement):
+        state.session.info["runs_changed"] = True
+
+
+@event.listens_for(Session, "after_commit")
+def _count_run_changes(session) -> None:
+    if session.info.pop("runs_changed", False):
+        runs_changed[0] += 1
+
+
+@event.listens_for(Session, "after_rollback")
+def _forget_run_changes(session) -> None:
+    session.info.pop("runs_changed", None)
+
+
 class AiChat(Base):
     """One conversation with the AI assistant. Each user sees only their own."""
 
@@ -475,36 +515,6 @@ class AiMessage(Base):
 # which are laid out for this length.
 NAME_MAX = 50
 LABEL_MAX = 30  # the optional label of one endpoint line in the New run window
-
-
-def cap_names() -> int:
-    """Cut run, suite, endpoint and planned-test names longer than NAME_MAX (from older versions).
-    Suite and endpoint names must stay unique, so a cut name that is taken gets " 2", " 3"..."""
-    changed = 0
-    with SessionLocal() as db:
-        for table, columns in (
-            (Run, ("name", "suite_name", "endpoint_name")),
-            (Schedule, ("name",)),
-            (Suite, ("name",)),
-            (Endpoint, ("name",)),
-        ):
-            taken = {row.name for row in db.scalars(select(table))} if table in (Suite, Endpoint) else set()
-            for row in db.scalars(select(table)):
-                for column in columns:
-                    value = getattr(row, column) or ""
-                    if len(value) <= NAME_MAX:
-                        continue
-                    cut = value[:NAME_MAX].rstrip()
-                    if table in (Suite, Endpoint):
-                        number = 2
-                        while cut in taken:
-                            cut = f"{value[: NAME_MAX - 3].rstrip()} {number}"
-                            number += 1
-                        taken.add(cut)
-                    setattr(row, column, cut)
-                    changed += 1
-        db.commit()
-    return changed
 
 
 MIGRATIONS = Path(__file__).parent / "migrations"

@@ -25,6 +25,10 @@ const labelOf = (o: PickOption) =>
     o.label
   );
 
+/** The picked choice in full on hover: a long label is cut with "…" in the box. */
+const hoverText = (selected: PickOption | PickOption[] | null) =>
+  selected && !Array.isArray(selected) ? [selected.label, selected.detail].filter(Boolean).join("\n") : undefined;
+
 /** Lists longer than this get a search box (typing narrows the list); shorter ones only open and pick. */
 const SEARCH_FROM = 8;
 
@@ -48,6 +52,7 @@ export function SearchSelect({
   compact,
   searchable,
   title,
+  newestFirst,
 }: {
   options: PickOption[];
   value: string | number | (string | number)[] | null;
@@ -62,6 +67,8 @@ export function SearchSelect({
   compact?: boolean;
   searchable?: boolean;
   title?: string;
+  /** The options are ordered newest first (`newestFirst()`): the list says so in a small heading. */
+  newestFirst?: boolean;
 }) {
   const byValue = new Map(options.map((o) => [o.value, o]));
   const selected = multi
@@ -69,15 +76,16 @@ export function SearchSelect({
     : value === null || value === undefined
       ? null
       : (byValue.get(value as string | number) ?? null);
+  const listed = newestFirst ? [{ label: "Newest first", options }] : options;
   return (
-    <div className={"pick" + (compact ? " pick-compact" : "")} title={title}>
+    <div className={"pick" + (compact ? " pick-compact" : "")} title={title ?? hoverText(selected)}>
       <Select<PickOption, boolean>
         unstyled
         classNamePrefix="pick"
         aria-label={ariaLabel}
         required={required}
         isDisabled={disabled}
-        options={options}
+        options={listed}
         value={selected}
         isMulti={multi}
         closeMenuOnSelect={!multi}

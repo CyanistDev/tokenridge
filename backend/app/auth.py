@@ -30,7 +30,7 @@ from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from . import audit, sso
 from .config import INITIAL_ADMIN_PASSWORD, INITIAL_ADMIN_USERNAME
@@ -169,7 +169,9 @@ def check_basic(request: Request, db: Session) -> User | None:
     minutes = _wait_minutes(username, address)
     if minutes:
         raise HTTPException(429, f"Too many failed sign-ins. Try again in {minutes} minutes.")
-    user = db.scalar(select(User).where(User.username == creds[0], User.source == "local"))
+    user = db.scalar(
+        select(User).where(User.username == creds[0], User.source == "local").options(selectinload(User.groups))
+    )
     known = bool(user and user.password_hash)
     if verify_password(creds[1], user.password_hash if known else UNKNOWN_USER_HASH) and known:
         return user
@@ -180,10 +182,16 @@ def check_basic(request: Request, db: Session) -> User | None:
 
 
 def current_user(request: Request, db: SessionDep) -> User:
+    user = signed_in_user(request, db)
+    db.commit()  # the connection goes back before the route waits for a worker thread (a full pool waited forever)
+    return user
+
+
+def signed_in_user(request: Request, db: Session) -> User:
     # 1. Session cookie set by the login page.
     user_id = request.session.get("uid")
     if user_id:
-        user = db.get(User, user_id)
+        user = db.get(User, user_id, options=[selectinload(User.groups)])  # groups now: role checks need no database
         token = session_token(user) if user else ""
         # SSO sessions end when an admin switches SSO off.
         if (

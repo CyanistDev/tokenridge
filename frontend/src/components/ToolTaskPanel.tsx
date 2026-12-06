@@ -9,6 +9,11 @@ import { CharCount, NumberInput } from "./FormFields";
 import { Info } from "./Info";
 import { SearchSelect } from "./SearchSelect";
 
+/** The task's own name in small text above its Name field, so a renamed task still says what it is. */
+export function TaskNameNote({ name }: { name: string }) {
+  return <div className="entry-panel-full muted small entry-original">Task name: {name}</div>;
+}
+
 /** A kubectl task whose command is apply: it sends the YAML pasted with it. */
 export const isKubectlApply = (row: { kind: string; line?: string }) =>
   row.kind === "kubectl" && (row.line ?? "").trim().split(/\s+/).includes("apply");
@@ -138,6 +143,7 @@ export function ToolTaskPanel({
           ⚠ It's dangerous and can break the agent or have unintended consequences. Use it with care!
         </div>
       )}
+      <TaskNameNote name={row.kind} />
       <label className="small" htmlFor={`tool-name-${row.key}`}>
         Name <span className="muted">(optional)</span>
       </label>

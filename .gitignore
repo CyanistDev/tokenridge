@@ -8,6 +8,20 @@ certs/*
 test-model/tls/
 .env.bak*
 
-# Test reports, scripts and backups (local only, never public)
-/test-reports/
+# Test reports: the test tools and reports are kept in git (private repo; make_public.py leaves the whole
+# folder out, never public). Screenshots, outputs, private files and backups stay local.
+/test-reports/**/*
+!/test-reports/**/
+!/test-reports/**/*.py
+!/test-reports/**/*.mjs
+!/test-reports/**/*.js
+!/test-reports/**/*.sh
+!/test-reports/**/*.ps1
+!/test-reports/**/*.md
+!/test-reports/**/*.patch
+/test-reports/**/private/
+/test-reports/**/out/
+/test-reports/**/backup*/
+/test-reports/backups/
+/test-reports/**/node_modules/
 *.tsbuildinfo

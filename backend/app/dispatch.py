@@ -10,8 +10,10 @@ the database is the queue.
   "paused"; it holds only its own agent's queue until someone presses Continue, cancels it, or the
   maximum wait of Settings -> Tasks is over (then continue or cancel the rest of the set).
 - A failed run stops the rest of its set unless its line has "Continue on failure".
-- One server, one run: a run waits while another run (on any agent) tests the same server address,
-  so two benchmarks never disturb each other's numbers.
+- One endpoint, one run (owner, 2026-12-04; was "one server, one run"): a run waits while another run
+  (on any agent) tests the same endpoint, so the same model is never measured twice at once. Different
+  endpoints may share an address (an AI gateway sends each model to its own server);
+  the endpoint window warns when a second endpoint gets an address already in use.
 - A running run whose agent sends nothing for SILENT_SECONDS fails ("The agent stopped answering").
 """
 
@@ -23,11 +25,11 @@ import threading
 from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from . import agents, settings_store
-from .db import Agent, Run, SessionLocal, now
+from .db import Agent, Run, SessionLocal, now, runs_changed
 
 log = logging.getLogger("tokenridge.dispatch")
 
@@ -45,12 +47,20 @@ def server_key(base_url: str) -> str:
     return f"{parts.scheme.lower()}://{parts.netloc.lower()}{path.rstrip('/')}"
 
 
+def same_endpoint(run: Run, other: Run) -> bool:
+    """Whether two runs test the same endpoint. A run whose endpoint was deleted (no id) is compared by
+    its address, so it still never runs next to a run on that server."""
+    if run.endpoint_id and other.endpoint_id:
+        return run.endpoint_id == other.endpoint_id
+    return server_key(run.endpoint_url) == server_key(other.endpoint_url)
+
+
 class Dispatcher:
     def __init__(self):
         self.live: dict[int, dict] = {}  # progress of running runs, as the agents report it
         self.cancelled: set[int] = set()
         self.last_seen: dict[int, datetime] = {}  # last message from the agent of each running run
-        self._lock = threading.Lock()  # one decision at a time: two agents never get the same server
+        self._lock = threading.Lock()  # one decision at a time: two agents never get the same endpoint
         self.task: asyncio.Task | None = None
         self.checks: dict[int, dict] = {}  # endpoint checks waiting for their agent
         self.check_futures: dict[int, asyncio.Future] = {}
@@ -118,10 +128,9 @@ class Dispatcher:
 
     @staticmethod
     def _server_busy(db: Session, run: Run) -> Run | None:
-        """The running run that tests the same server as `run`, if any."""
-        key = server_key(run.endpoint_url)
+        """The running run that tests the same endpoint as `run`, if any."""
         for other in db.scalars(select(Run).where(Run.status == "running", Run.id != run.id)):
-            if server_key(other.endpoint_url) == key:
+            if same_endpoint(run, other):
                 return other
         return None
 
@@ -142,10 +151,47 @@ class Dispatcher:
             return f"Waiting for run #{first.id} on the same agent"
         same = self._server_busy(db, run)
         if same is not None:
-            return f"Waiting for run #{same.id} on the same server"
+            return f"Waiting for run #{same.id} on the same endpoint"
         if agents.agent_status(db, agent) == "offline":
             return "Waiting: the agent is offline"
         return ""
+
+    def wait_reasons(self, db: Session, runs: list[Run]) -> dict[int, str]:
+        """wait_reason of many runs at once (the Runs list): the same answers from four reads, instead of
+        several reads per waiting run (one of them loaded every running run whole)."""
+        queued = [run for run in runs if run.status == "queued"]
+        agent_ids = {run.agent_id for run in queued if run.agent_id}
+        if not queued:
+            return {}
+        by_id = {agent.id: agent for agent in db.scalars(select(Agent).where(Agent.id.in_(agent_ids)))}
+        running = db.execute(
+            select(Run.id, Run.agent_id, Run.endpoint_id, Run.endpoint_url).where(Run.status == "running")
+        ).all()
+        busy: dict[int, int] = {}
+        for row in running:
+            busy.setdefault(row.agent_id, row.id)
+        first_query = select(Run.agent_id, func.min(Run.id)).where(Run.agent_id.in_(agent_ids), Run.status.in_(WAITING))
+        first = dict(db.execute(first_query.group_by(Run.agent_id)).all())
+        reasons = {}
+        for run in queued:
+            agent = by_id.get(run.agent_id) if run.agent_id else None
+            same = next((other for other in running if other.id != run.id and same_endpoint(run, other)), None)
+            if agent is None:
+                reason = "Waiting: no agent" if not run.agent_name else "The agent was removed"
+            elif not agent.enabled:
+                reason = "Waiting: the agent is turned off"
+            elif busy.get(agent.id):
+                reason = f"Waiting: the agent is busy with run #{busy[agent.id]}"
+            elif first.get(agent.id) is not None and first[agent.id] != run.id:
+                reason = f"Waiting for run #{first[agent.id]} on the same agent"
+            elif same is not None:
+                reason = f"Waiting for run #{same.id} on the same endpoint"
+            elif not agents.needs_token(agent) and not agents.contacted_lately(agent):
+                reason = "Waiting: the agent is offline"
+            else:
+                reason = ""
+            reasons[run.id] = reason
+        return reasons
 
     # ---------- messages from agents ----------
 
@@ -174,8 +220,9 @@ class Dispatcher:
         return run_id in self.cancelled
 
     def forget(self, run_id: int) -> None:
-        for store in (self.live, self.last_seen):
-            store.pop(run_id, None)
+        if self.live.pop(run_id, None) is not None:
+            runs_changed[0] += 1  # a Runs list made while a finished run still showed progress is made again
+        self.last_seen.pop(run_id, None)
         self.cancelled.discard(run_id)
 
     # ---------- job tokens: what an agent uses for the calls of one run ----------
@@ -233,11 +280,11 @@ class Dispatcher:
             pause_next(db, run_id)
         db.commit()
 
-    def agent_restarted(self, db: Session, agent: Agent) -> int:
-        """An agent signed up again: the run it was running is gone with its old process."""
+    def agent_restarted(self, db: Session, agent: Agent, why: str = "The agent restarted during this run") -> int:
+        """An agent signed up again (or signed off): the run it was running is gone with its old process."""
         count = 0
         for run in db.scalars(select(Run).where(Run.agent_id == agent.id, Run.status == "running")):
-            run.status, run.error, run.finished_at = "failed", "The agent restarted during this run", now()
+            run.status, run.error, run.finished_at = "failed", why, now()
             count += 1
             self.run_finished(db, run.id)
         db.commit()

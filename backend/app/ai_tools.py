@@ -25,6 +25,7 @@ import httpx
 from pydantic import ValidationError
 
 from .ai_help import HELP_TOPICS
+from .dispatch import server_key
 
 # Longest tool result sent to the model, in characters (about 3-4 characters per token).
 RESULT_MAX = 12_000
@@ -794,13 +795,20 @@ async def system_prompt_summary(app: AppClient, config: dict) -> str:
 async def propose_suite(app: AppClient, args: dict) -> Proposal:
     from .api import SuiteConfig  # here, not at the top: api imports nothing from the assistant
 
-    unknown_settings(args.get("config") or {}, SuiteConfig)
-    config = await suite_base(app, args)
-    config.update(args.get("config") or {})
+    asked = dict(args.get("config") or {})
+    if isinstance(asked.get("prompt_set_id"), int) and "prompt_set_ids" not in asked:
+        # The most common wrong name: one id for the list of ids.
+        asked["prompt_set_ids"] = [asked.pop("prompt_set_id")]
+    unknown_settings(asked, SuiteConfig)
+    config = await suite_base(app, {**args, "config": asked})
+    config.update(asked)
     prompts = config.get("prompts")
     typed = isinstance(prompts, list) and any(isinstance(p, str) and p.strip() for p in prompts)
     if not typed and not config.get("prompt_set_ids"):
         raise ToolError(NO_PROMPTS)
+    if not typed and asked.get("prompt_set_ids") and "prompt_source" not in asked:
+        # Models give the sets and leave out the source; the defaults start with typed prompts.
+        config["prompt_source"] = "saved"
     try:
         config = SuiteConfig(**config).model_dump()
     except ValidationError as exc:
@@ -914,6 +922,36 @@ async def propose_run(app: AppClient, args: dict) -> Proposal:
     return Proposal(title=title, summary=lines, method="POST", path=path, body=body, name_field="name", form=form)
 
 
+async def same_address_note(app: AppClient, body: dict, endpoint_id) -> list[str]:
+    """As the endpoint window (owner, 2026-12-04/05; runs wait per endpoint), for a new or changed address or model:
+    another endpoint with the same address AND model name refuses the card (the API refuses it too); one with
+    only the same address adds a warning line."""
+
+    def model_at(endpoint: dict) -> tuple[str, str]:
+        return server_key(endpoint["base_url"]), (endpoint.get("model") or "").strip()
+
+    own = int(endpoint_id) if endpoint_id else None
+    endpoints = await app.get("/endpoints")
+    if any(e["id"] == own and model_at(e) == model_at(body) for e in endpoints):
+        return []  # unchanged address and model
+    others = [e for e in endpoints if e["id"] != own and model_at(e)[0] == model_at(body)[0]]
+    same_model = [e["name"] for e in others if model_at(e) == model_at(body)]
+    if same_model:
+        raise ToolError(
+            f'"{same_model[0]}" already has this address and model name, so this endpoint cannot be saved. '
+            "Next: use that endpoint, or propose another address or model name."
+        )
+    if not others or any(e["id"] == own and model_at(e)[0] == model_at(body)[0] for e in endpoints):
+        return []
+    names = [e["name"] for e in others]
+    more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+    return [
+        f"Same address as {', '.join(names[:3])}{more}: runs of different endpoints can run at the same time, "
+        "so tests on one server can overlap and change each other's results (fine for an AI gateway that sends "
+        "each model to its own server)"
+    ]
+
+
 async def propose_endpoint(app: AppClient, args: dict) -> Proposal:
     for field in ("name", "notes"):  # the model once copied the user's key into the notes
         if KEY_LIKE.search(str(args.get(field) or "")):
@@ -930,9 +968,10 @@ async def propose_endpoint(app: AppClient, args: dict) -> Proposal:
         body = {**{k: current[k] for k in keys}, **body, "api_key": None}  # None = keep the stored key
     if not body.get("name") or not body.get("base_url"):
         raise ToolError("Give name and base_url")
+    summary = [f"URL: {body['base_url']}", f"Model: {body.get('model') or '(the server’s first model)'}"]
     return Proposal(
         title="Change endpoint" if endpoint_id else "Add endpoint",
-        summary=[f"URL: {body['base_url']}", f"Model: {body.get('model') or '(the server’s first model)'}"],
+        summary=summary + await same_address_note(app, body, endpoint_id),
         method="PUT" if endpoint_id else "POST",
         path=f"/endpoints/{int(endpoint_id)}" if endpoint_id else "/endpoints",
         body=body,

@@ -125,6 +125,15 @@ def register(db: Session, signup_token: str, address: str, versions: dict, name:
     return agent, key
 
 
+def sign_off(db: Session, agent: Agent) -> None:
+    """A stopping agent: its key stops working and it shows offline at once, so the agent that replaces
+    it is not refused as "connected from another machine" (that wait is for an agent that could not
+    sign off: killed or crashed)."""
+    agent.key_hash = ""
+    agent.last_contact_at = None
+    db.flush()
+
+
 def agent_for_key(db: Session, key: str) -> Agent | None:
     """The enabled agent with this key, or None."""
     if not key:
@@ -152,5 +161,8 @@ def agent_status(db: Session, agent: Agent) -> str:
         return "needs_token"
     if running_run_id(db, agent):
         return "busy"
-    recent = agent.last_contact_at and now() - agent.last_contact_at <= timedelta(seconds=ONLINE_SECONDS)
-    return "online" if recent else "offline"
+    return "online" if contacted_lately(agent) else "offline"
+
+
+def contacted_lately(agent: Agent) -> bool:
+    return bool(agent.last_contact_at and now() - agent.last_contact_at <= timedelta(seconds=ONLINE_SECONDS))

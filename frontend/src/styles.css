@@ -42,6 +42,7 @@
   --good: #0a7d0a; /* 5.2:1 on cards (WCAG AA) */
   --warning: #fab219;
   --warning-ink: #7a4d00;
+  --warning-button-ink: #3a2600; /* text on a yellow button, both themes (Save anyway, 2026-12-04) */
   --critical: #d03b3b;
   --series-1: #2a78d6;
   --series-2: #eb6834;
@@ -145,6 +146,7 @@
   --color-ring: var(--accent);
   --color-good: var(--good);
   --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-button-ink);
   --color-sidebar: var(--rail);
   --color-sidebar-foreground: var(--rail-text);
   --color-sidebar-primary: var(--accent);
@@ -190,10 +192,14 @@
     display: revert;
     vertical-align: revert;
   }
+  /* min-width 0: browsers keep a fieldset as wide as its content, so a wide table inside pushed the box
+     under the field beside it (KV cache "Each count sends", 2026-12-04). Now it stays in its space and
+     the content wraps or scrolls (owner, 2026-12-04). */
   fieldset:not([data-slot]) {
     margin: revert;
     padding: revert;
     border: revert;
+    min-width: 0;
   }
   legend {
     padding: revert;

@@ -75,10 +75,40 @@ CHOICE_NUDGE = (
 )
 
 
+OPTION_LINE = re.compile(r"^\s*(\d+\.|[-*•]|\|)\s*\**[A-Z]")
+
+
+def is_option_line(line: str) -> bool:
+    # A table row with numbers in it is a result, not a choice; ids like "#1" are names, not numbers.
+    if line.lstrip().startswith("|") and re.search(r"\d", re.sub(r"#\d+", "", line)):
+        return False
+    return bool(OPTION_LINE.match(line))
+
+
+def text_before_choice(text: str) -> str:
+    """The explanation above options written as text: shown with the buttons that replace the options."""
+    blocks = re.split(r"\n\s*\n", text.strip())
+    # Only the closing question and its one list of options go; a list of findings above them stays.
+    asked = listed = False
+    while blocks and not (asked and listed):
+        is_question, is_list = "?" in blocks[-1], is_choice_block(blocks[-1])
+        if not (is_question or is_list):
+            break
+        asked, listed = asked or is_question, listed or is_list
+        blocks.pop()
+    return "\n\n".join(blocks)
+
+
+def is_choice_block(block: str) -> bool:
+    return any(is_option_line(line) for line in block.split("\n"))
+
+
 def looks_like_text_choice(text: str) -> bool:
-    """A reply that offers two or more options as a list or table and ends with a question."""
-    options = len(re.findall(r"^\s*(\d+\.|[-*•]|\|)\s*\**[A-Z]", text, re.MULTILINE))
+    """A reply that ends with a question and two or more options as a list or table next to it. Lists and
+    tables further up are the answer itself (results, explanations), not choices."""
     tail = "\n".join(text.strip().split("\n")[-6:])
+    last_blocks = re.split(r"\n\s*\n", text.strip())[-2:]
+    options = sum(is_option_line(line) for block in last_blocks for line in block.split("\n"))
     return options >= 2 and "?" in tail
 
 
@@ -633,6 +663,7 @@ async def run_turn(request: Request, user: User, chat_id: int, body: AiTurnIn, t
         nudged = False
         choice_nudged = False  # options written as text get one nudge to buttons
         retry_note: list[dict] = []
+        kept_text = ""  # the explanation of an answer whose options became buttons
         for _ in range(MAX_ROUNDS):
             rows = await asyncio.to_thread(load_rows, chat_id)
             # The example messages go before the history: a shown tool call taught the model to use option
@@ -665,12 +696,16 @@ async def run_turn(request: Request, user: User, chat_id: int, body: AiTurnIn, t
                 and looks_like_text_choice(answer["content"])
             ):
                 choice_nudged = True
+                kept_text = text_before_choice(answer["content"])
                 retry_note = [
                     {"role": "assistant", "content": answer["content"]},
                     {"role": "user", "content": CHOICE_NUDGE},
                 ]
                 yield {"type": "step"}  # the browser drops the text it showed
                 continue
+            if kept_text and answer["tool_calls"] and not answer["content"].strip():
+                answer["content"] = kept_text
+            kept_text = ""
             data = {"tool_calls": answer["tool_calls"], "thinking": answer["reasoning"], "model": model}
             await asyncio.to_thread(save_message, chat_id, "assistant", answer["content"], data)
             yield {"type": "step"}  # the browser reloads the chat here

@@ -496,6 +496,7 @@ textarea {
 .tile .sub {
   font-size: 0.857rem;
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
 .chart-title {
@@ -949,6 +950,7 @@ th[aria-sort] .sort-mark {
   padding: 8px 10px;
   background: var(--surface-2);
   font-size: 0.929rem;
+  overflow-wrap: anywhere;
 }
 .compare-layout {
   display: grid;
@@ -1620,6 +1622,10 @@ th.min-num {
 /* A part of the panel across both columns (the bash warning). */
 .entry-panel-full {
   grid-column: 1 / -1;
+}
+/* "Task name: …" above a task's Name field: a long endpoint name wraps instead of widening the panel. */
+.entry-original {
+  overflow-wrap: anywhere;
 }
 .entry-examples {
   grid-column: 2;
@@ -2434,6 +2440,12 @@ button.badge-button:hover {
   color: var(--muted);
   font-size: 0.786rem;
   font-weight: 400;
+}
+/* "Newest first" above a list ordered by id, newest at the top. */
+.pick__group-heading {
+  padding: 2px 9px 4px;
+  color: var(--muted);
+  font-size: 0.786rem;
 }
 .pick__menu-notice {
   padding: 8px 10px;

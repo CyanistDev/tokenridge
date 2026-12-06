@@ -10,12 +10,15 @@ Settings (environment):
 
 Two loops run side by side: one takes runs (one at a time), the other takes endpoint checks, so a
 check is answered while a run is going. Nothing is stored: each start signs up again and gets a new
-agent key.
+agent key. When stopped (docker stop, an upgrade, Ctrl+C) it signs off, so the agent that replaces it
+is accepted at once.
 """
 
 import asyncio
+import contextlib
 import logging
 import os
+import signal
 import socket
 import ssl
 import sys
@@ -24,12 +27,15 @@ from pathlib import Path
 from app import engines
 
 from . import check_job, run_job
-from .client import AppClient, Unauthorized
+from .client import AppClient, NameInUse, Unauthorized
 
 log = logging.getLogger("tokenridge.agent")
 
 RETRY_SECONDS = 5
 SIGNUP_RETRY_SECONDS = 60  # after a refused sign-up (wrong token, turned off, too many tries)
+# The name is still in use by the agent this one replaces: it frees up when that one signs off, or
+# 2 minutes after its last contact if it could not (killed, crashed). Owner, 2026-12-04: 30 s.
+IN_USE_RETRY_SECONDS = 30
 IDLE_SECONDS = 0.2  # after "nothing to do": the app normally held the question 30 s already
 
 
@@ -92,6 +98,9 @@ class Agent:
                 self.signed_up_once = True
                 log.info("signed up with %s", self.client.base_url)
                 return
+            except NameInUse as exc:
+                log.warning("the app refused the sign-up: %s (trying again in %d s)", exc, IN_USE_RETRY_SECONDS)
+                await asyncio.sleep(IN_USE_RETRY_SECONDS)
             except Unauthorized as exc:
                 log.error("the app refused the sign-up: %s", exc)
                 await asyncio.sleep(SIGNUP_RETRY_SECONDS)
@@ -142,6 +151,29 @@ class Agent:
                 log.warning("check loop: %s", exc)
                 await asyncio.sleep(RETRY_SECONDS)
 
+    async def work(self) -> None:
+        await self.sign_up()
+        await asyncio.gather(self.run_loop(), self.check_loop())
+
+    async def work_until(self, stop: asyncio.Event) -> None:
+        """Signs up and works until `stop` is set, then signs off. The loops are stopped first, so
+        nothing signs up again with the key the sign-off ends."""
+        work = asyncio.create_task(self.work())
+        stopped = asyncio.create_task(stop.wait())
+        await asyncio.wait({work, stopped}, return_when=asyncio.FIRST_COMPLETED)
+        for task in (work, stopped):
+            task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await work
+        await self.sign_off()
+
+    async def sign_off(self) -> None:
+        try:
+            await self.client.sign_off()
+            log.info("signed off: stopping")
+        except Exception as exc:  # the app is down too: the next agent waits up to 2 minutes
+            log.warning("could not sign off (%s): stopping anyway", exc)
+
     async def answer_check(self, job: dict) -> None:
         try:
             await self.client.check_result(job["check_id"], await check_job.run(job))
@@ -149,14 +181,23 @@ class Agent:
             log.warning("check %s: %s", job.get("check_id"), exc)
 
 
+def stop_signal() -> asyncio.Event:
+    """Set when the agent is asked to stop. Python as a container's first process ignores SIGTERM
+    unless it handles it, so `docker stop` would otherwise wait 10 s and kill it without a sign-off."""
+    stop = asyncio.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(NotImplementedError):  # Windows has no loop signal handlers
+            asyncio.get_running_loop().add_signal_handler(sig, stop.set)
+    return stop
+
+
 async def start() -> None:
     config = settings()
     ca_file_note(config["ca_file"])
     engines.remove_leftover_prompt_files()  # from a run that was stopped mid-way
+    stop = stop_signal()
     async with AppClient(config["url"], verify=config["ca_file"] or True) as client:
-        agent = Agent(client, config["token"], config["name"])
-        await agent.sign_up()
-        await asyncio.gather(agent.run_loop(), agent.check_loop())
+        await Agent(client, config["token"], config["name"]).work_until(stop)
 
 
 def main() -> None:

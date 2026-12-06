@@ -24,7 +24,7 @@ from .api import router
 from .audit import AuditTrail
 from .auth import ReaderUser, create_initial_admin
 from .builtin_prompts import seed_builtin_sets, seed_builtin_suites, seed_builtin_system_prompts
-from .db import SessionLocal, Suite, cap_names, now, upgrade_schema
+from .db import SessionLocal, Suite, now, upgrade_schema
 from .dispatch import dispatcher
 from .scheduling import fill_schedule_crons, scheduler_loop
 
@@ -40,7 +40,7 @@ EXAMPLE_SUITE = {
         "aiperf": {
             "request_rate": 0.0,
             "arrival_pattern": "constant",
-            "workers_max": 0,
+            "workers_max": 8,
             "use_server_token_count": True,
             "tokenizer": "",
         },
@@ -233,7 +233,6 @@ def report_unreadable_secrets() -> list[str]:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     upgrade_schema()
-    cap_names()  # names longer than NAME_MAX from older versions are cut once
     engines.remove_leftover_prompt_files()  # tagged or shuffled prompt copies never stay on disk
     encrypt_plain_secrets()
     report_unreadable_secrets()  # names each endpoint whose stored key the current key cannot open
@@ -274,8 +273,22 @@ CONTENT_SECURITY_POLICY = (
 NO_CSP_PATHS = ("/api/docs", "/docs/oauth2-redirect", "/redoc")
 
 
+# Without a session cookie or an Authorization header a request is a sign-in or an agent sign-up: a few
+# hundred bytes. The small limit stops anyone on the network from filling the memory without signing in.
+UNSIGNED_BODY_BYTES = 64 * 1024
+
+
+def body_limit(headers: list[tuple[bytes, bytes]]) -> int:
+    """MAX_BODY_BYTES for a request that claims a sign-in, UNSIGNED_BODY_BYTES for the rest. Only a claim:
+    the route still checks the sign-in."""
+    for name, value in headers:
+        if name == b"authorization" or (name == b"cookie" and b"tokenridge_session=" in value):
+            return MAX_BODY_BYTES
+    return UNSIGNED_BODY_BYTES
+
+
 class BodyLimit:
-    """Refuses request bodies over MAX_BODY_BYTES, counted as they arrive (a Content-Length can be
+    """Refuses request bodies over body_limit(), counted as they arrive (a Content-Length can be
     missing or wrong). Plain ASGI, like SecurityHeaders."""
 
     def __init__(self, app):
@@ -285,8 +298,10 @@ class BodyLimit:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        length = dict(scope.get("headers") or []).get(b"content-length", b"0")
-        if not length.isdigit() or int(length) > MAX_BODY_BYTES:
+        headers = scope.get("headers") or []
+        limit = body_limit(headers)
+        length = dict(headers).get(b"content-length", b"0")
+        if not length.isdigit() or int(length) > limit:
             response = JSONResponse({"detail": "The request is too large"}, status_code=413)
             await response(scope, receive, send)
             return
@@ -297,7 +312,7 @@ class BodyLimit:
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
-                if received > MAX_BODY_BYTES:
+                if received > limit:
                     raise StarletteHTTPException(413, "The request is too large")
             return message
 

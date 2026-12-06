@@ -75,7 +75,12 @@ function stepLabel(name: string, args: Record<string, unknown> = {}): string {
   return labels[name] ?? name.replace(/_/g, " ");
 }
 
-/** The assistant's text: Markdown, links to app pages open in the app. */
+/** A page of this app: one leading "/". The browser reads "//host" and "/\host" as another site. */
+function isAppLink(href: string | undefined): href is string {
+  return !!href && href.startsWith("/") && href[1] !== "/" && href[1] !== "\\";
+}
+
+/** The assistant's text: Markdown, links to app pages open in the app, all others in a new tab. */
 function Answer({ text }: { text: string }) {
   const navigate = useNavigate();
   return (
@@ -84,7 +89,7 @@ function Answer({ text }: { text: string }) {
         remarkPlugins={[remarkGfm]}
         components={{
           a: ({ href, children }) =>
-            href?.startsWith("/") ? (
+            isAppLink(href) ? (
               <a
                 href={href}
                 onClick={(e) => {
@@ -95,7 +100,7 @@ function Answer({ text }: { text: string }) {
                 {children}
               </a>
             ) : (
-              <a href={href} target="_blank" rel="noreferrer">
+              <a href={href} target="_blank" rel="noreferrer noopener">
                 {children}
               </a>
             ),

@@ -21,6 +21,11 @@ class Unauthorized(Exception):
     """The agent key is not accepted (removed, turned off, or replaced by a newer sign-up)."""
 
 
+class NameInUse(Unauthorized):
+    """The sign-up was refused because an agent with this name still counts as connected from another
+    address: the one this agent replaces, until it signs off or has been silent for 2 minutes."""
+
+
 class AppClient:
     def __init__(self, base_url: str, verify=True, transport: httpx.AsyncBaseTransport | None = None):
         self.base_url = base_url.rstrip("/")
@@ -45,11 +50,19 @@ class AppClient:
         """fresh=False: this process renews its key (the app keeps the run it is running)."""
         body = {"token": signup_token, "versions": versions, "fresh": fresh, "name": name}
         response = await self.http.post("/api/agent/register", json=body)
-        if response.status_code in (401, 403, 409, 429):
+        if response.status_code == 409:
+            raise NameInUse(response.json().get("detail", response.text))
+        if response.status_code in (401, 403, 429):
             raise Unauthorized(response.json().get("detail", response.text))
         response.raise_for_status()
         self.key = response.json()["key"]
         return self.key
+
+    async def sign_off(self) -> None:
+        """Tells the app this agent is stopping, so the agent that replaces it is accepted at once."""
+        if self.key:
+            response = await self.http.post("/api/agent/sign-off", headers=self._bearer(self.key), timeout=5)
+            response.raise_for_status()
 
     async def next_job(self, kind: str = "any") -> dict | None:
         response = await self.http.get(

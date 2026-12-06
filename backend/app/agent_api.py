@@ -79,6 +79,7 @@ def running_job(run_id: int, request: Request, db: SessionDep) -> Run:
         dispatcher.forget(run_id)
         raise HTTPException(410, "This run is no longer running")
     dispatcher.touch(run_id)
+    db.commit()  # the connection goes back before the route waits for a worker thread
     return run
 
 
@@ -163,6 +164,25 @@ def register(request: Request, db: SessionDep, body: RegisterIn | None = None):
         category="agent_sign_ups",
     )
     return {"agent_id": agent.id, "name": agent.name, "key": key}
+
+
+@router.post("/sign-off", status_code=204)
+def sign_off(agent: CurrentAgent, request: Request, db: SessionDep):
+    """The agent is stopping (docker stop, an upgrade): its key ends and it shows offline, so the agent
+    that replaces it can sign up at once, even from another address. A run it was running fails."""
+    dispatcher.agent_restarted(db, agent, "The agent was stopped during this run")
+    agents.sign_off(db, agent)
+    db.commit()
+    audit.record(
+        f"agent {agent.name}",
+        "Agent signed off",
+        "agent",
+        agent.id,
+        agent.name,
+        address=caller_address(request),
+        category="agent_sign_ups",
+    )
+    return Response(status_code=204)
 
 
 # ------------------------------------------------------------------ work

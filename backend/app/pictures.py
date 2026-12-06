@@ -108,10 +108,10 @@ def used_ids(db: Session) -> set[int]:
     used = set()
     for prompt_images in db.scalars(select(PromptSet.prompt_images)):
         used |= ids_of(prompt_images)
-    for config in db.scalars(select(Suite.config)):
-        used |= ids_of((config or {}).get("prompt_images"))
-    for config in db.scalars(select(Run.config)):
-        used |= ids_of((config or {}).get("prompt_images"))
+    # Only the picture lists, never whole settings: a run's settings hold its prompts (often 100 KB or more).
+    for table in (Suite, Run):
+        for prompt_images in db.scalars(select(table.config["prompt_images"])):
+            used |= ids_of(prompt_images)
     return used
 
 

@@ -11,6 +11,7 @@ import {
   DataTable,
   ErrorBox,
   Field,
+  HoverTip,
   Info,
   MassDelete,
   Modal,
@@ -121,14 +122,85 @@ function serverOf(url: string): string {
   }
 }
 
+/** An address as the app compares endpoints: scheme, host, port and path, without a trailing "/v1" or "/"
+ * (as `dispatch.server_key`; "" when it is not an address yet). */
+function addressOf(url: string): string {
+  try {
+    const parts = new URL(url.trim());
+    const path = parts.pathname.replace(/\/+$/, "").replace(/\/v1$/, "").replace(/\/+$/, "");
+    return `${parts.protocol}//${parts.host.toLowerCase()}${path}`;
+  } catch {
+    return "";
+  }
+}
+
+/** Other endpoints on the address typed in the form (owner, 2026-12-04/05; runs wait per endpoint):
+ * - "model": one of them also has the same model name: saving is refused (the API refuses it too).
+ * - "address": only the address is the same: a warning, and Save becomes "Save anyway".
+ * Only for an address or model that is new or changed, so older endpoints can still be edited. */
+type Clash = { kind: "model" | "address"; others: Endpoint[] } | null;
+
+function clashOf(form: { base_url: string; model: string }, endpoint: Endpoint | null, all: Endpoint[]): Clash {
+  const address = addressOf(form.base_url);
+  if (!address) return null;
+  const sameAddress = all.filter((other) => other.id !== endpoint?.id && addressOf(other.base_url) === address);
+  const sameModel = sameAddress.filter((other) => other.model.trim() === form.model.trim());
+  const unchanged = endpoint && addressOf(endpoint.base_url) === address;
+  if (sameModel.length && !(unchanged && endpoint.model.trim() === form.model.trim())) {
+    return { kind: "model", others: sameModel };
+  }
+  return sameAddress.length && !unchanged ? { kind: "address", others: sameAddress } : null;
+}
+
+const namesOf = (others: Endpoint[]) =>
+  others
+    .slice(0, 3)
+    .map((other) => other.name)
+    .join(", ") + (others.length > 3 ? ` and ${others.length - 3} more` : "");
+
+function ClashBox({ clash }: { clash: NonNullable<Clash> }) {
+  if (clash.kind === "model") {
+    return (
+      <div className="full alert" role="alert">
+        <b>Same address and model name as {namesOf(clash.others)}.</b> This model already has an endpoint, so it cannot
+        be saved: two endpoints for one model could test it at the same time and change each other's results. Use that
+        endpoint, or change the address or model name.
+      </div>
+    );
+  }
+  return (
+    <div className="full alert warn" role="alert">
+      <b>Same address as {namesOf(clash.others)}.</b> Runs of different endpoints can run at the same time. If these
+      endpoints are on one server, their tests can overlap and change each other's results. That is fine for an AI
+      gateway that sends each model to its own server.
+    </div>
+  );
+}
+
+/** Save; "Save anyway" (yellow) past an address warning; greyed out, with the reason on hover, for a model
+ * that already has an endpoint. */
+function SaveButton({ clash }: { clash: Clash }) {
+  if (clash?.kind === "model") {
+    return (
+      <HoverTip text="This address and model name already have an endpoint." className="inline-flex">
+        <Button disabled>Save</Button>
+      </HoverTip>
+    );
+  }
+  return clash ? <Button variant="warning">Save anyway</Button> : <Button>Save</Button>;
+}
+
 function EndpointForm({
   endpoint,
+  endpoints,
   agentId,
   setAgentId,
   onClose,
   onSaved,
 }: {
   endpoint: Endpoint | null;
+  /** All saved endpoints, to warn about a second endpoint with the same address. */
+  endpoints: Endpoint[];
   /** The agent the Test button checks from (shared with "Check from" on the page). */
   agentId: number | null;
   setAgentId: (id: number | null) => void;
@@ -151,6 +223,7 @@ function EndpointForm({
   const apiKey = endpoint && !form.api_key ? null : form.api_key;
   // A stored key only goes to the server it was saved for (the API refuses it for another one).
   const keyNeeded = !!endpoint?.has_api_key && !form.api_key && serverOf(form.base_url) !== serverOf(endpoint.base_url);
+  const clash = clashOf(form, endpoint, endpoints);
 
   async function test() {
     const number = ++testNumber.current;
@@ -205,6 +278,7 @@ function EndpointForm({
               required
             />
           </Field>
+          {clash && <ClashBox clash={clash} />}
           <Field
             label="API key"
             info="Sent as a Bearer token with every request. It is stored in the app's database and never shown again."
@@ -319,7 +393,7 @@ function EndpointForm({
           <Button variant="outline" type="button" onClick={onClose}>
             Cancel
           </Button>
-          <Button>Save</Button>
+          <SaveButton clash={clash} />
         </div>
       </form>
     </Modal>
@@ -571,6 +645,7 @@ export function EndpointsPage({ user }: { user: User }) {
       {editing && (
         <EndpointForm
           endpoint={editing === "new" ? null : editing}
+          endpoints={data ?? []}
           agentId={checkAgent}
           setAgentId={setCheckAgent}
           onClose={() => setEditing(null)}

@@ -190,6 +190,7 @@ function NewRunForm({
             {/* Searchable: open it and type a name, #ID or description (react-select). */}
             <SearchSelect
               ariaLabel="Test suite"
+              newestFirst
               placeholder="Search or choose a suite…"
               noOptions="No suite matches"
               required

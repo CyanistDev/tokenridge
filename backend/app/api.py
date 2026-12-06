@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import shutil
+import threading
 import unicodedata
 from datetime import datetime, timedelta
 from typing import Annotated, Any, Literal
@@ -13,7 +14,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -51,6 +52,7 @@ from .auth import (
 )
 from .builtin_prompts import listed_order, newest_first
 from .db import (
+    FINISHED,
     LABEL_MAX,
     NAME_MAX,
     Agent,
@@ -75,7 +77,8 @@ from .db import (
     iso,
     now,
 )
-from .dispatch import dispatcher, end_pause, pause_when_over, paused_until
+from .db import runs_changed as db_runs_changed
+from .dispatch import dispatcher, end_pause, pause_when_over, paused_until, server_key
 from .scheduling import (
     clean_cron,
     fields_label,
@@ -744,6 +747,27 @@ def key_stays_with_its_server(saved: Endpoint, body: EndpointIn) -> None:
         raise HTTPException(400, KEY_FOR_NEW_SERVER)
 
 
+def refuse_same_model(db: Session, body: EndpointIn, endpoint: Endpoint | None = None) -> None:
+    """One endpoint per model (owner, 2026-12-05): runs wait per endpoint, so a second endpoint with the same
+    address and model name could test that model at the same time. Editing an endpoint without changing its
+    address or model is always allowed (older copies stay editable)."""
+
+    def model_at(item) -> tuple[str, str]:
+        return server_key(item.base_url), (item.model or "").strip()
+
+    if endpoint is not None and model_at(endpoint) == model_at(body):
+        return
+    others = list(db.scalars(select(Endpoint)))
+    if any(other is not endpoint and other.name == body.name.strip() for other in others):
+        return  # a taken name is refused with its own clearer message when saving
+    for other in others:
+        if other is not endpoint and model_at(other) == model_at(body):
+            raise HTTPException(
+                409,
+                f'"{other.name}" already has this address and model name. Use it, or change the address or model name.',
+            )
+
+
 @router.get("/endpoints")
 def list_endpoints(db: SessionDep, _: ReaderUser):
     return [endpoint_out(e) for e in db.scalars(select(Endpoint).order_by(Endpoint.name))]
@@ -751,6 +775,7 @@ def list_endpoints(db: SessionDep, _: ReaderUser):
 
 @router.post("/endpoints")
 def create_endpoint(body: EndpointIn, db: SessionDep, _: TesterUser):
+    refuse_same_model(db, body)
     endpoint = Endpoint(**body.model_dump(exclude={"api_key"}), api_key=body.api_key or "")
     db.add(endpoint)
     keep_one_ai_default(db, endpoint)
@@ -762,6 +787,7 @@ def create_endpoint(body: EndpointIn, db: SessionDep, _: TesterUser):
 def update_endpoint(endpoint_id: int, body: EndpointIn, db: SessionDep, _: TesterUser):
     endpoint = get_or_404(db, Endpoint, endpoint_id)
     key_stays_with_its_server(endpoint, body)
+    refuse_same_model(db, body, endpoint)
     for key, value in body.model_dump(exclude={"api_key"}).items():
         setattr(endpoint, key, value)
     if body.api_key is not None:
@@ -1321,7 +1347,8 @@ class AIPerfOptions(BaseModel):
 
     request_rate: float = Field(0.0, ge=0, le=100000)  # 0 = no rate limit, concurrency only
     arrival_pattern: Literal["constant", "poisson"] = "constant"
-    workers_max: int = Field(0, ge=0, le=256)  # 0 = let AIPerf decide
+    # 0 = let AIPerf decide (up to 32). 8: every worker holds the prompts in memory (owner, 2026-12-05).
+    workers_max: int = Field(8, ge=0, le=256)
     use_server_token_count: bool = True  # False = AIPerf tokenizes itself
     tokenizer: str = ""  # HuggingFace id, needed when the line above is off
 
@@ -1387,7 +1414,7 @@ class SuiteConfig(BaseModel):
     cooldown_s: float = Field(1.0, ge=0, le=300)
     extra_body: dict = {}  # merged into every request
     # Avoid prefix-cache hits: a random tag before each prompt, so no two requests of a stage
-    # share their beginning (engines.tagged_prompts). Off for suites saved before it existed;
+    # share their beginning (engines.stage_tags). Off for suites saved before it existed;
     # new suites get it from Settings -> Suite defaults (on).
     unique_prompts: bool = False
     # With unique_prompts: "Each level and repetition has different tags": new tags for every
@@ -1764,7 +1791,7 @@ def prompt_file_response(db: Session, engine: str, config: dict, concurrency: in
     if config.get("prompt_images"):
         return prompt_zip_response(db, engine, config, concurrency, repetition, name + ".zip")
     name += ".jsonl"
-    return Response(
+    return StreamingResponse(  # sent line by line as it is made, never held whole
         engines.stage_file(engine, config, concurrency, repetition),
         media_type="application/jsonl",
         headers=attachment(name),
@@ -2003,7 +2030,14 @@ def live_for(run: Run, sees_tasks: bool) -> dict | None:
     return {**live, "text": f"Task: {tool}"}  # the command line stays hidden from readers
 
 
-def run_out(run: Run, detail: bool = False, sees_tasks: bool = True, settings: dict | None = None) -> dict:
+def run_out(
+    run: Run,
+    detail: bool = False,
+    sees_tasks: bool = True,
+    settings: dict | None = None,
+    headline: dict | None = None,
+    wait_reason: str | None = None,
+) -> dict:
     """sees_tasks: False for readers (task commands, YAML and output are left out). settings: the few
     copied suite settings the list shows (LIST_SETTINGS), when the list did not load the whole copy."""
     config = run.config if settings is None else settings
@@ -2032,7 +2066,9 @@ def run_out(run: Run, detail: bool = False, sees_tasks: bool = True, settings: d
         "live": live_for(run, sees_tasks),
         "agent_id": run.agent_id,
         "agent_name": run.agent_name or "",
-        "wait_reason": dispatcher.wait_reason(object_session(run), run) if object_session(run) else "",
+        "wait_reason": wait_reason
+        if wait_reason is not None
+        else (dispatcher.wait_reason(object_session(run), run) if object_session(run) else ""),
         "pause_after": bool(run.pause_after),
         "paused_at": iso(run.paused_at),
         "paused_until": iso(paused_until(run)),
@@ -2046,7 +2082,7 @@ def run_out(run: Run, detail: bool = False, sees_tasks: bool = True, settings: d
         out["summary"] = {"top_errors": [], **(run.summary or {}), "by_concurrency": exports.summary_levels(run)}
         out["stages"] = [stage_out(s) for s in run.stages]
     else:
-        headline = run_headline(run)
+        headline = headline if settings is not None else run_headline(run)
         if headline:
             out["headline"] = headline
     return out
@@ -2118,8 +2154,12 @@ def stage_out(s: Stage) -> dict:
 
 
 def run_headline(run: Run) -> dict | None:
+    return headline_of(run.summary)
+
+
+def headline_of(summary: dict | None) -> dict | None:
     """Headline numbers for the list: the best throughput level."""
-    levels = (run.summary or {}).get("by_concurrency") or []
+    levels = (summary or {}).get("by_concurrency") or []
     best = max(levels, key=lambda level: level["metrics"].get("output_tokens_per_s", {}).get("mean", 0), default=None)
     if best:
         m = best["metrics"]
@@ -2140,16 +2180,78 @@ def sees_tasks(user: User) -> bool:
 # The copied suite settings the Runs list shows. The rest of the copy (prompt texts too, up to many MB
 # per run) is not read for the list.
 LIST_SETTINGS = ("engine", "load_type", "load_mode")
-NOT_IN_LIST = (Run.config, Run.tasks_before, Run.tasks_after, Run.task_results, Run.entry_fields)
+NOT_IN_LIST = (Run.config, Run.summary, Run.tasks_before, Run.tasks_after, Run.task_results, Run.entry_fields)
+
+# What the list shows from a finished run's copied settings and summary, by run and finish time. Neither
+# changes once a run has finished, so the list reads them once instead of on every call (a run's settings
+# copy holds its prompts, often 100 KB or more; its summary about 20 KB; every browser asks every 3 s).
+_finished_extras: dict[tuple[int, datetime], tuple[dict, dict | None]] = {}
+
+
+def list_extras(db: Session, runs: list[Run]) -> dict[int, tuple[dict, dict | None]]:
+    """(the LIST_SETTINGS, the headline) of each run."""
+    extras = {
+        run.id: _finished_extras[(run.id, run.finished_at)]
+        for run in runs
+        if (run.id, run.finished_at) in _finished_extras
+    }
+    finished_at = {run.id: run.finished_at for run in runs if run.id not in extras}
+    ids = list(finished_at)
+    picked = [Run.config[key].as_string().label(key) for key in LIST_SETTINGS]
+    for start in range(0, len(ids), 500):
+        query = select(Run.id, Run.summary, *picked).where(Run.id.in_(ids[start : start + 500]))
+        for row in db.execute(query):
+            extras[row.id] = (list_settings(row), headline_of(row.summary))
+            if finished_at[row.id] is not None:
+                _finished_extras[(row.id, finished_at[row.id])] = extras[row.id]
+    return extras
+
+
+# The finished runs of the list, each as its JSON text, newest first, and what they were made from: the count of
+# finished-run changes in this process, plus their number and newest id (changes made by another process).
+_finished_part: dict = {"made_from": None, "rows": []}
+_finished_part_lock = threading.Lock()  # one request makes it again; the others wait and use it
+
+
+def list_json(run: Run, shown: bool, extras: tuple[dict, dict | None], wait_reason: str | None = None) -> bytes:
+    """One run of the list, written like JSONResponse writes it."""
+    out = run_out(run, sees_tasks=shown, settings=extras[0], headline=extras[1], wait_reason=wait_reason)
+    return json.dumps(out, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+
+def finished_rows(db: Session) -> list[tuple[int, bytes]]:
+    """The finished runs of the list. Their list entries are the same for everyone (no live progress, wait or
+    pause) and change only with a database change, so they are made again only after one."""
+    counted = select(func.count(Run.id), func.max(Run.id)).where(Run.status.in_(FINISHED))
+    made_from = (db_runs_changed[0], *db.execute(counted).one())
+    if _finished_part["made_from"] == made_from:
+        return _finished_part["rows"]
+    with _finished_part_lock:
+        if _finished_part["made_from"] == made_from:  # made by the request this one waited for
+            return _finished_part["rows"]
+        query = select(Run).options(*(defer(c) for c in NOT_IN_LIST)).where(Run.status.in_(FINISHED))
+        runs = list(db.scalars(query.order_by(Run.id.desc())))
+        extras = list_extras(db, runs)
+        rows = [(run.id, list_json(run, True, extras[run.id])) for run in runs]
+        _finished_part.update(made_from=made_from, rows=rows)
+        return rows
 
 
 @router.get("/runs")
 def list_runs(db: SessionDep, user: ReaderUser):
-    # Every run: the list pages, sorts and filters in the browser, over all runs.
+    # Every run: the list pages, sorts and filters in the browser, over all runs. Every open Runs page asks
+    # every 3 s; the finished runs (nearly all of them) are kept ready, the others are made each time.
     shown = sees_tasks(user)
-    picked = [Run.config[key].as_string().label(key) for key in LIST_SETTINGS]
-    rows = db.execute(select(Run, *picked).options(*(defer(c) for c in NOT_IN_LIST)).order_by(Run.id.desc()))
-    return [run_out(row.Run, sees_tasks=shown, settings=list_settings(row)) for row in rows]
+    live = set(dispatcher.live)  # a finished run with progress left over is made fresh, like the unfinished ones
+    finished = [row for row in finished_rows(db) if row[0] not in live]
+    fresh_query = select(Run).options(*(defer(c) for c in NOT_IN_LIST))
+    fresh_query = fresh_query.where(Run.status.not_in(FINISHED) | Run.id.in_(live))
+    fresh_runs = list(db.scalars(fresh_query))
+    extras = list_extras(db, fresh_runs)
+    waits = dispatcher.wait_reasons(db, fresh_runs)
+    fresh = [(run.id, list_json(run, shown, extras[run.id], waits.get(run.id, ""))) for run in fresh_runs]
+    rows = sorted([*finished, *fresh], key=lambda row: -row[0])
+    return Response(b"[" + b",".join(text for _, text in rows) + b"]", media_type="application/json")
 
 
 def list_settings(row) -> dict:
@@ -2365,6 +2467,19 @@ class ScheduleIn(RunCreate, RepeatIn):
     pass
 
 
+class ScheduleEdit(RepeatIn):
+    """Edit window: a new start time and repeat, and optionally a new name (owner, 2026-12-04)."""
+
+    name: str | None = Field(None, min_length=1, max_length=NAME_MAX)
+
+    @field_validator("name")
+    @classmethod
+    def not_blank(cls, name: str | None) -> str | None:
+        if name is not None and not name.strip():
+            raise ValueError("The name cannot be empty")
+        return name.strip() if name is not None else None
+
+
 def plan_times(body: RepeatIn) -> tuple[datetime, str]:
     """First start (UTC) and cron of a planned test. A one-off must lie in the future; a repeating
     test starts at the first cron time not before the chosen start (and not in the past)."""
@@ -2487,15 +2602,17 @@ def pause_or_resume_schedule(schedule_id: int, body: SchedulePatch, db: SessionD
 
 
 @router.put("/schedules/{schedule_id}")
-def change_schedule_times(schedule_id: int, body: RepeatIn, db: SessionDep, user: TesterUser):
-    """Edit window: a new start time and repeat. The test is planned again (on, last error cleared);
-    the suite, endpoints and name stay."""
+def change_schedule_times(schedule_id: int, body: ScheduleEdit, db: SessionDep, user: TesterUser):
+    """Edit window: a new start time and repeat, and a new name if given. The test is planned again
+    (on, last error cleared); the suite and endpoints stay. Runs it already started keep their names."""
     schedule = get_or_404(db, Schedule, schedule_id)
     tools_allowed_or_403(db, user, tool_access.entry_tasks(schedule_entries(schedule)))
     if not (schedule.suite_id and db.get(Suite, schedule.suite_id)):
         raise HTTPException(400, "Its test suite was deleted, so it cannot run again. Plan a new test instead.")
     schedule.run_at, schedule.cron = plan_times(body)
     schedule.repeat = body.repeat
+    if body.name is not None:
+        schedule.name = body.name
     schedule.enabled, schedule.last_error = True, ""
     db.commit()
     return schedule_out(schedule, db)
@@ -2638,8 +2755,10 @@ def export_run(
 def export_rows(db: Session, run_id: int, kind: str) -> list:
     """The requests or server readings of a run, for the CSV files that list them."""
     if kind == "requests":
-        query = select(RequestResult).where(RequestResult.run_id == run_id).order_by(RequestResult.id)
-    elif kind == "timeline":
+        # Plain rows, not objects: a big run has 100,000 rows or more, and objects cost 4x the time and memory.
+        columns = [c for c in RequestResult.__table__.columns if c.name != "run_id"]
+        return list(db.execute(select(*columns).where(RequestResult.run_id == run_id).order_by(RequestResult.id)))
+    if kind == "timeline":
         query = select(MetricSample).where(MetricSample.run_id == run_id).order_by(MetricSample.t)
     else:
         return []

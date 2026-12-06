@@ -21,6 +21,7 @@ described once, typed, in api.SuiteConfig.
 """
 
 import asyncio
+import contextlib
 import hashlib
 import io
 import json
@@ -32,6 +33,7 @@ import tempfile
 import time
 import urllib.parse
 import zipfile
+from collections.abc import Iterator
 from importlib import metadata
 from pathlib import Path
 
@@ -65,7 +67,7 @@ DURATION_MODE_ROWS = 20000
 # Tagged prompts in "fixed time" mode: enough rows for the suite's requests per stream per second
 # (tags_per_stream_second, default 2) at the highest level, at least TAGGED_DURATION_MIN_ROWS, at
 # most TAGGED_MAX_ROWS (and about 200 MB of text).
-TAGGED_DURATION_MIN_ROWS = 5000
+TAGGED_DURATION_MIN_ROWS = 1000  # owner, 2026-12-05 (was 5000): smaller files for slow models
 TAGGED_MAX_ROWS = 200_000
 TAGGED_MAX_CHARS = 200_000_000
 TAG_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
@@ -255,23 +257,22 @@ def tagged_row_count(config: dict) -> int:
     return max(len(prompts), min(wanted, TAGGED_MAX_ROWS, TAGGED_MAX_CHARS // average))
 
 
-def tagged_prompts(config: dict, rng: random.Random | None = None) -> list[str] | None:
-    """A tagged prompt list for one repetition: made when the repetition starts and used for
-    all its levels; the next repetition gets new tags. Kept in memory only, never saved.
-    Prompts in list order (going round the list), each with its own random tag. None when the
-    suite's "Avoid prefix-cache hits" switch is off: then the prompt files stay as they were."""
+def stage_tags(config: dict, rng: random.Random | None = None) -> list[str] | None:
+    """The tags of one stage, one per row of the prompt file: row i is tags[i] + the prompt at i
+    (going round the prompt list). Only the tags are kept (6 letters each), never tagged copies of the
+    prompts: the file's lines are made one at a time when it is written. None when the suite's
+    "Avoid prefix-cache hits" switch is off: then the prompt files stay as they were."""
     if not config.get("unique_prompts"):
         return None
     rng = rng or random.Random()
-    prompts, tags = config["prompts"], set()
-    rows = []
-    for i in range(tagged_row_count(config)):
+    tags, seen = [], set()
+    for _ in range(tagged_row_count(config)):
         tag = make_tag(rng)
-        while tag in tags:  # 2 billion possible tags, but make sure
+        while tag in seen:  # 2 billion possible tags, but make sure
             tag = make_tag(rng)
-        tags.add(tag)
-        rows.append(tag_prompt(tag, prompts[i % len(prompts)]))
-    return rows
+        seen.add(tag)
+        tags.append(tag)
+    return tags
 
 
 def stage_order(total: int, block: int, rng: random.Random) -> list[int]:
@@ -321,7 +322,7 @@ def sends_system_prompt(config: dict) -> bool:
 def guidellm_row(config: dict, text: str, pictures: list[str] = ()) -> str:
     """One line of GuideLLM's prompts.jsonl: the system prompt goes in front of the (tagged) prompt,
     untagged, so the server can cache it. Pictures: the first in "image", the others for their own
-    files (guidellm_picture_files)."""
+    files (split_guidellm_line)."""
     row = {"prompt": text}
     if sends_system_prompt(config):
         row["system_prompt"] = config["system_prompt"]
@@ -338,19 +339,16 @@ def guidellm_picture_file_count(config: dict) -> int:
     return max(0, most - 1)
 
 
-def guidellm_picture_files(lines: list[str], count: int) -> tuple[list[str], list[list[str]]]:
-    """prompts.jsonl without the extra pictures, and the lines of pictures-2.jsonl ... (count files),
-    one row for every row of prompts.jsonl."""
+def split_guidellm_line(line: str, count: int) -> list[str]:
+    """One row of GuideLLM's files: [its prompts.jsonl line, its line of pictures-2.jsonl, ...]. With no
+    extra picture files (count 0) the line stays as it is."""
     if not count:
-        return lines, []
-    main, extra = [], [[] for _ in range(count)]
-    for line in lines:
-        row = json.loads(line)
-        more = row.pop(GUIDELLM_MORE_PICTURES, [])
-        main.append(json.dumps(row))
-        for place, file_lines in enumerate(extra):
-            file_lines.append(json.dumps({"image": more[place] if place < len(more) else None}))
-    return main, extra
+        return [line]
+    row = json.loads(line)
+    more = row.pop(GUIDELLM_MORE_PICTURES, [])
+    return [json.dumps(row)] + [
+        json.dumps({"image": more[place] if place < len(more) else None}) for place in range(count)
+    ]
 
 
 def aiperf_row(config: dict, text: str, pictures: list[str] = ()) -> str:
@@ -383,23 +381,40 @@ def prompt_file_lines(
     engine: str,
     config: dict,
     concurrency: int,
-    tagged: list[str] | None = None,
+    tags: list[str] | None = None,
     limit: int | None = None,
     rng: random.Random | None = None,
     picture_files=None,
 ) -> tuple[list[str], int]:
-    """The lines of prompts.jsonl for one stage, and how many there are in total.
+    """The first lines of prompts.jsonl for one stage (Show command, tests), and how many there are
+    in total. Whole files (the agent, the Download) are made one line at a time with prompt_file_rows.
+    limit = build only the first lines, the total is still the full count."""
+    total, line = prompt_file_rows(engine, config, concurrency, tags, rng, picture_files)
+    count = total if limit is None else min(limit, total)
+    return [line(i) for i in range(count)], total
 
-    tagged = the real tagged prompts while a run is going. Without them (Show command and its
+
+def prompt_file_rows(
+    engine: str,
+    config: dict,
+    concurrency: int,
+    tags: list[str] | None = None,
+    rng: random.Random | None = None,
+    picture_files=None,
+):
+    """How many lines prompts.jsonl has for one stage, and a function that makes line i. The lines are
+    made only when asked for, so a big file is never held in memory whole.
+
+    tags = the real tags while a run is going (stage_tags). Without them (Show command and its
     Download, which makes them for one stage) tagged prompts get [xxxxxx]: the real tags are never saved.
-    limit = build only the first lines (Show command), the total is still the full count.
     rng = shuffle the order (a running stage with "Randomized prompt order"); Show command keeps
     the list order, because every stage gets a new random order.
     picture_files(row, picture ids) = the files of one row's pictures (the agent); Show command
     names them picture-<id>."""
     prompts = config["prompts"]
-    if tagged is not None:
-        total, text_of = len(tagged), tagged.__getitem__
+    if tags is not None:
+        total = len(tags)
+        text_of = lambda row: tag_prompt(tags[row], prompts[row % len(prompts)])
     elif config.get("unique_prompts"):
         total = tagged_row_count(config)
         text_of = lambda row: tag_prompt(TAG_PLACEHOLDER, prompts[row % len(prompts)])
@@ -417,18 +432,34 @@ def prompt_file_lines(
         picture_ids = row_pictures(config, row)
         return make_row(config, text_of(row), files_of(row, picture_ids) if picture_ids else [])
 
-    count = total if limit is None else min(limit, total)
-    return [line(i) for i in range(count)], total
+    return total, line
 
 
-def stage_file(engine: str, config: dict, concurrency: int, repetition: int) -> str:
+def stage_file(engine: str, config: dict, concurrency: int, repetition: int) -> Iterator[str]:
     """The prompts.jsonl of one stage (level and repetition) for Show command's Download: real
-    tags and the random order, made in memory when the button is clicked and never saved. The
-    seed comes from the settings, so the same choice always gives the same file."""
+    tags and the random order, never saved. The lines are made while the file is sent, like the agent
+    writes them, so a big file is never held in memory whole. The seed comes from the settings, so the
+    same choice always gives the same file."""
     ctx = StageContext(config, "", "", "", True, "", lambda: False, seed=download_seed(config))
     ctx.set_stage(repetition, concurrency)
-    lines, _ = ctx.stage_lines(engine, stage_concurrency(config, concurrency))
-    return "".join(line + "\n" for line in lines)
+    total, line = ctx.stage_rows(engine, stage_concurrency(config, concurrency))
+    return file_pieces(line, total)
+
+
+def file_pieces(line, total: int, piece_size: int = 1_000_000) -> Iterator[str]:
+    """Lines 0 .. total-1 joined into pieces of about 1 MB. Sending one line at a time made a 200 MB
+    Download 6x slower and twice as big compressed (every piece is compressed on its own); 1 MB
+    pieces are as fast and small as sending the file whole, with about 1 MB in memory."""
+    piece, length = [], 0
+    for i in range(total):
+        text = line(i) + "\n"
+        piece.append(text)
+        length += len(text)
+        if length >= piece_size:
+            yield "".join(piece)
+            piece, length = [], 0
+    if piece:
+        yield "".join(piece)
 
 
 def stage_zip(
@@ -541,14 +572,14 @@ def write_prompt_file(ctx: "StageContext", engine: str, concurrency: int, folder
     if ctx.dry_run:
         return prompt_file_lines(engine, ctx.config, concurrency, limit=0)[1]
     ctx.stage_folder, ctx.copies_bytes, ctx.copy_digests = folder, 0, set()
-    lines, total = ctx.stage_lines(engine, concurrency)
-    extra = []
-    if engine == "guidellm":
-        lines, extra = guidellm_picture_files(lines, guidellm_picture_file_count(ctx.config))
-    files = [("prompts.jsonl", lines)] + [(f"pictures-{n}.jsonl", rows) for n, rows in enumerate(extra, 2)]
-    for name, file_lines in files:
-        with open(folder / name, "w", encoding="utf-8") as file:
-            file.write("".join(line + "\n" for line in file_lines))
+    total, line = ctx.stage_rows(engine, concurrency)
+    extra = guidellm_picture_file_count(ctx.config) if engine == "guidellm" else 0
+    names = ["prompts.jsonl"] + [f"pictures-{n}.jsonl" for n in range(2, extra + 2)]
+    with contextlib.ExitStack() as stack:
+        files = [stack.enter_context(open(folder / name, "w", encoding="utf-8")) for name in names]
+        for i in range(total):  # each line is made, written and forgotten
+            for file, text in zip(files, split_guidellm_line(line(i), extra), strict=True):
+                file.write(text + "\n")
     return total
 
 
@@ -621,7 +652,7 @@ class StageContext:
         self.seed = random.randrange(1 << 62) if seed is None else seed
         self.repetition, self.concurrency = 1, None
         self._tag_seed = None
-        self.tagged = None  # "Avoid prefix-cache hits": tagged prompts of this stage
+        self.tags = None  # "Avoid prefix-cache hits": the tags of this stage (stage_tags)
         self.picture_paths: dict[int, Path] = {}  # the run's pictures, written by the agent
         self.picture_types: dict[int, str] = {}  # Show command: picture id -> media type, for file names
         self.stage_folder: Path | None = None  # where this stage's unique picture copies go
@@ -638,7 +669,7 @@ class StageContext:
         key = tag_seed(self.config, self.seed, repetition, concurrency)
         if key != self._tag_seed:
             self._tag_seed = key
-            self.tagged = tagged_prompts(self.config, random.Random(key))
+            self.tags = stage_tags(self.config, random.Random(key))
 
     def order_rng(self) -> random.Random | None:
         """The random order of this stage's prompt file, or None (list order) when the suite's
@@ -662,7 +693,7 @@ class StageContext:
                 engine,
                 self.config,
                 concurrency,
-                self.tagged,
+                self.tags,
                 limit=PREVIEW_LINES,
                 rng=rng,
                 picture_files=self.preview_picture_files,
@@ -672,7 +703,8 @@ class StageContext:
                 engine, self.config, concurrency, limit=PREVIEW_LINES, picture_files=self.preview_picture_files
             )
         if engine == "guidellm":
-            lines = guidellm_picture_files(lines, guidellm_picture_file_count(self.config))[0]
+            count = guidellm_picture_file_count(self.config)
+            lines = [split_guidellm_line(line, count)[0] for line in lines]
         return file_preview(lines, total)
 
     def preview_picture_files(self, row: int, picture_ids: list[int]) -> list[str]:
@@ -687,12 +719,16 @@ class StageContext:
             return self.picture_paths[picture_id].name
         return picture_file_name(picture_id, self.picture_types.get(picture_id, "image/jpeg"))
 
-    def stage_lines(self, engine: str, concurrency: int) -> tuple[list[str], int]:
-        """The prompt file of this stage, as the engine gets it: tags and order made for this stage."""
+    def stage_rows(self, engine: str, concurrency: int):
+        """The prompt file of this stage, as the engine gets it (tags and order made for this stage): how
+        many lines, and a function that makes line i (see prompt_file_rows)."""
         files = self.picture_files if self.picture_paths else None
-        return prompt_file_lines(
-            engine, self.config, concurrency, self.tagged, rng=self.order_rng(), picture_files=files
-        )
+        return prompt_file_rows(engine, self.config, concurrency, self.tags, self.order_rng(), files)
+
+    def stage_lines(self, engine: str, concurrency: int) -> tuple[list[str], int]:
+        """All lines of this stage's prompt file at once (tests)."""
+        total, line = self.stage_rows(engine, concurrency)
+        return [line(i) for i in range(total)], total
 
     def unique_pictures(self) -> bool:
         # The same switch as the tags: a tagged prompt gets its own picture copies.
@@ -1013,7 +1049,7 @@ async def run_guidellm(ctx: StageContext, concurrency: int, folder: Path) -> tup
     sample = ctx.preview_file("guidellm", concurrency)
     file_note = (
         tagged_note(config, ctx.dry_run)
-        if ctx.tagged
+        if ctx.tags
         else f"prompts.jsonl: {total:,} lines (GuideLLM stops at the end of the file)."
     )
     ctx.record_reproduce(
@@ -1173,7 +1209,7 @@ async def run_aiperf(ctx: StageContext, concurrency: int, folder: Path) -> tuple
         concurrency,
         {"prompts.jsonl": ctx.preview_file("aiperf", concurrency)},
         tls_env,
-        (tagged_note(config, ctx.dry_run) + " " if ctx.tagged else "")
+        (tagged_note(config, ctx.dry_run) + " " if ctx.tags else "")
         + order_note(config, ctx.dry_run)
         + "Concurrency is the --concurrency value.",
     )

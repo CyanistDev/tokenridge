@@ -33,7 +33,7 @@ import { CharCount, NumberInput } from "./FormFields";
 import { CopyButton } from "./CommandText";
 import { Info } from "./Info";
 import { SearchSelect } from "./SearchSelect";
-import { isKubectlApply, ToolTaskPanel } from "./ToolTaskPanel";
+import { isKubectlApply, TaskNameNote, ToolTaskPanel } from "./ToolTaskPanel";
 import { useLoad } from "./useLoad";
 
 const TOOLS: ToolName[] = ["kubectl", "helm", "curl", "bash"];
@@ -412,6 +412,10 @@ export function TaskList({
               {rows.map((row, index) => {
                 const endpoint = row.kind === "endpoint" ? endpoints.find((e) => e.id === row.endpointId) : undefined;
                 const named = ownName(row, endpoints);
+                const originalName = endpoint?.name ?? "(deleted endpoint)";
+                const taskName = row.kind === "endpoint" ? originalName : row.kind === "pause" ? "Pause" : row.kind;
+                // A task's own name takes the place of its task name; hovering it shows the task name.
+                const nameTitle = named ? `Task name: ${taskName}` : undefined;
                 const custom = row.kind === "endpoint" && (named || row.fields.trim());
                 const problem = row.kind === "pause" && row.enabled ? pauseProblem(rows, row.key) : "";
                 return (
@@ -426,7 +430,7 @@ export function TaskList({
                           <span className="entry-text">
                             {isTool(row.kind) ? (
                               <>
-                                <b>{named || row.kind}</b>{" "}
+                                <b title={nameTitle}>{named || row.kind}</b>{" "}
                                 <span
                                   className="muted mono small entry-command"
                                   title={`${row.kind} ${row.line ?? ""}`}
@@ -437,16 +441,16 @@ export function TaskList({
                               </>
                             ) : row.kind === "endpoint" ? (
                               <>
-                                <b>{endpoint?.name ?? "(deleted endpoint)"}</b>{" "}
+                                <b title={nameTitle}>{named || originalName}</b>{" "}
                                 <span className="muted mono small">{endpoint?.model}</span>
-                                {custom && <span className="badge ml-6">{named || "custom kwargs"}</span>}
+                                {custom && !named && <span className="badge ml-6">custom kwargs</span>}
                                 {endpoint && !endpoint.tls_verify && (
                                   <span className="badge warn ml-6">⚠ TLS not verified</span>
                                 )}
                               </>
                             ) : (
                               <>
-                                <b>{named || "Pause"}</b>{" "}
+                                <b title={nameTitle}>{named || "Pause"}</b>{" "}
                                 <span className="muted small">
                                   waits up to {row.minutes ?? longest} min for Continue
                                 </span>
@@ -497,6 +501,7 @@ export function TaskList({
                         </div>
                         {row.open && row.kind === "endpoint" && (
                           <div className="entry-panel">
+                            <TaskNameNote name={originalName} />
                             <label className="small" htmlFor={`entry-name-${row.key}`}>
                               Name <span className="muted">(optional)</span>
                             </label>
@@ -571,6 +576,7 @@ export function TaskList({
                         )}
                         {row.open && row.kind === "pause" && (
                           <div className="entry-panel">
+                            <TaskNameNote name="Pause" />
                             <label className="small" htmlFor={`pause-name-${row.key}`}>
                               Name <span className="muted">(optional)</span>
                             </label>

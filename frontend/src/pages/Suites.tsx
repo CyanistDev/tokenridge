@@ -51,7 +51,7 @@ import { Button } from "@/components/ui/button";
 const DEFAULTS: SuiteConfig = {
   engine: "guidellm",
   guidellm: { warmup_fraction: 0, cooldown_fraction: 0, http2: true },
-  aiperf: { request_rate: 0, arrival_pattern: "constant", workers_max: 0, use_server_token_count: true, tokenizer: "" },
+  aiperf: { request_rate: 0, arrival_pattern: "constant", workers_max: 8, use_server_token_count: true, tokenizer: "" },
   api_mode: "chat",
   system_prompt_source: "none",
   system_prompt_id: null,
@@ -157,8 +157,9 @@ export function UniquePromptsHelp() {
       </span>
       <ul className="tip-list">
         <li>
-          <b>For a fixed time:</b> multiplier × highest level × seconds, at least 5,000. Example: 2 × 20 × 60 s = 2,400,
-          so 5,000. If they run out, GuideLLM ends the level early and AIPerf starts the list again (tags repeat).
+          <b>For a fixed time:</b> multiplier × highest level × seconds, at least 1,000. Example: 2 × 20 × 60 s = 2,400.
+          Example: 2 × 1 × 60 s = 120, so 1,000. If they run out, GuideLLM ends the level early and AIPerf starts the
+          list again (tags repeat).
         </li>
         <li>
           <b>Each prompt once:</b> one per prompt. Example: 150 prompts at 20 concurrent = 150 tagged prompts, 20 in
@@ -1348,6 +1349,7 @@ function PromptsPart({
               <SearchSelect
                 multi
                 ariaLabel="Prompt sets"
+                newestFirst
                 placeholder="Search or pick prompt sets…"
                 noOptions="No prompt set matches"
                 value={config.prompt_set_ids ?? []}
@@ -1452,6 +1454,7 @@ function SystemPromptChoice({ config, set, update, systemPrompts }: ConfigPart &
           ) : (
             <SearchSelect
               ariaLabel="System prompt"
+              newestFirst
               placeholder="Search or pick a system prompt…"
               noOptions="No system prompt matches"
               value={config.system_prompt_id ?? null}
@@ -1670,17 +1673,17 @@ function DurationEnd({ config, set }: Omit<ConfigPart, "update">) {
   );
 }
 
-/** Tagged prompts for a fixed time: multiplier x highest level x seconds, at least 5,000. */
+/** Tagged prompts for a fixed time: multiplier x highest level x seconds, at least 1,000. */
 function TagsPerStreamSecond({ config, set, levelList }: Omit<ConfigPart, "update"> & { levelList: string[] }) {
   const highestLevel = Math.max(1, ...levelList.map(Number).filter((level) => level > 0));
   const perStreamSecond = config.tags_per_stream_second ?? 2;
   const wanted = Math.round(perStreamSecond * highestLevel * config.duration_seconds);
-  const written = Math.min(200000, Math.max(5000, wanted));
+  const written = Math.min(200000, Math.max(1000, wanted));
   return (
     <Field
       label="Tagged prompts per stream per second"
       full
-      hint={`${perStreamSecond} × ${highestLevel} × ${config.duration_seconds} s = ${fmt(wanted, 0)} → ${fmt(written, 0)} tagged prompts per repetition (at least 5,000).`}
+      hint={`${perStreamSecond} × ${highestLevel} × ${config.duration_seconds} s = ${fmt(wanted, 0)} → ${fmt(written, 0)} tagged prompts per repetition (at least 1,000).`}
       info={
         "How many tagged prompts to write for a fixed time, per stream (concurrent request) and second, at the highest level.\nDefault: 2.\nRaise it: for very short answers.\nIf the prompts run out: GuideLLM ends the level early and AIPerf starts the list again."
       }
@@ -1898,7 +1901,7 @@ function AIPerfOptions({ config, update }: ConfigPart) {
         )}
         <Field
           label="Max worker processes"
-          info="AIPerf sends load from several processes so it stays accurate at high concurrency. 0 lets AIPerf choose."
+          info="How many processes AIPerf sends the load from. Each one uses memory, more so with big prompt lists; 8 is enough for most tests. 0 lets AIPerf choose (up to 32, from the number of CPU cores)."
         >
           <NumberInput min={0} value={config.aiperf.workers_max} onChange={(v) => setOption("workers_max", v)} />
         </Field>
@@ -2257,6 +2260,7 @@ export function SuitesPage({ user }: { user: User }) {
                 rows={data}
                 columns={columns}
                 rowKey={(s) => s.id}
+                defaultSort={{ key: "id", desc: true }}
                 storageKey="suites"
                 empty="No test suites yet."
                 selection={

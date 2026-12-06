@@ -4,14 +4,27 @@ import { Link } from "react-router";
 import { api, can } from "../api";
 import { fmtDate } from "../format";
 import { PlannedTest, User } from "../types";
-import { Column, DataTable, ErrorBox, MassDelete, Modal, useAction, useDialog, useLoad } from "../components";
+import {
+  CharCount,
+  Column,
+  DataTable,
+  ErrorBox,
+  Field,
+  MassDelete,
+  Modal,
+  useAction,
+  useDialog,
+  useLoad,
+} from "../components";
+import { NAME_MAX } from "../constants";
 import { defaultStartTime, Repeat, REPEAT_LABELS, RepeatPicker, toLocalInput } from "../components/RepeatPicker";
 import { useAiPage } from "../ai";
 import { Button } from "@/components/ui/button";
 
-/** Edit window: a new start time and repeat. The suite, endpoints and name stay as planned. */
+/** Edit window: the name, a new start time and repeat. The suite and endpoints stay as planned. */
 function EditTimes({ test, onClose, onSaved }: { test: PlannedTest; onClose: () => void; onSaved: () => void }) {
   // A start time that passed (a finished or paused test) is replaced by a new default one.
+  const [name, setName] = useState(test.name);
   const [startAt, setStartAt] = useState(() =>
     new Date(test.run_at) > new Date() ? toLocalInput(new Date(test.run_at)) : defaultStartTime(),
   );
@@ -21,7 +34,7 @@ function EditTimes({ test, onClose, onSaved }: { test: PlannedTest; onClose: () 
   async function submit(event: FormEvent) {
     event.preventDefault();
     const ok = await action.run(() =>
-      api(`/schedules/${test.id}`, "PUT", { run_at: new Date(startAt).toISOString(), repeat, cron }),
+      api(`/schedules/${test.id}`, "PUT", { name, run_at: new Date(startAt).toISOString(), repeat, cron }),
     );
     if (ok) onSaved();
   }
@@ -30,10 +43,13 @@ function EditTimes({ test, onClose, onSaved }: { test: PlannedTest; onClose: () 
       <form className="stack" onSubmit={submit}>
         <ErrorBox error={action.error} />
         <div className="muted small">
-          Change when it starts and how it repeats. Saving plans it again (also a paused or finished test); the suite
-          and endpoints stay.
+          Change its name, when it starts and how it repeats. Saving plans it again (also a paused or finished test);
+          the suite and endpoints stay. Runs it already started keep their names.
         </div>
         <div className="form-grid">
+          <Field label="Name" hint={<CharCount value={name} max={NAME_MAX} />} full>
+            <input value={name} onChange={(e) => setName(e.target.value)} maxLength={NAME_MAX} required />
+          </Field>
           <RepeatPicker
             startAt={startAt}
             onStartAt={setStartAt}

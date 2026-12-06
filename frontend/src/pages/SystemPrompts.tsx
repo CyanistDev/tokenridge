@@ -257,6 +257,7 @@ export function SystemPromptsTab({ user }: { user: User }) {
             rows={data}
             columns={columns}
             rowKey={(s) => s.id}
+            defaultSort={{ key: "id", desc: true }}
             storageKey="system-prompts"
             empty="No system prompts yet."
             selection={

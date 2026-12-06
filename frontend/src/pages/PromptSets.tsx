@@ -740,6 +740,7 @@ export function PromptSetsTab({ user }: { user: User }) {
             rows={data}
             columns={columns}
             rowKey={(s) => s.id}
+            defaultSort={{ key: "id", desc: true }}
             storageKey="prompt-sets"
             empty="No prompt sets yet."
             selection={

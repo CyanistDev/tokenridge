@@ -17,6 +17,8 @@ const buttonVariants = cva(
         ghost: "hover:bg-accent hover:text-accent-foreground dark:hover:bg-accent/50",
         link: "h-auto px-0 text-primary underline-offset-4 hover:underline has-[>svg]:px-0",
         danger: "border border-destructive/40 bg-card text-destructive shadow-xs hover:bg-destructive/10",
+        // Saving past a warning shown just above it ("Save anyway").
+        warning: "bg-warning text-warning-foreground hover:bg-warning/85",
       },
       size: {
         default: "h-9 px-4 py-2 has-[>svg]:px-3",
