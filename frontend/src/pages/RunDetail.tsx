@@ -1298,7 +1298,7 @@ function stageColumns(cacheTest: boolean): Column<Stage>[] {
   ];
 }
 
-/** "Request results": measured from the outside by the engine (key results, latency, every single run). */
+/** "Request results": measured from the outside by the engine (summary, latency, every single run). */
 function RequestResults({
   run,
   levels,
@@ -1322,35 +1322,7 @@ function RequestResults({
         <Info text="Measured from the outside by the benchmark engine: what a user of the endpoint experiences." />{" "}
         <span className="muted small">measured by {run.engine_label}</span>
       </h2>
-      <Group title="Key results" sub="Token throughput and time to first token" open>
-        <div className="grid-2">
-          <LineCard
-            info={EXPLAIN.throughput + "\n" + EXPLAIN.std}
-            title="Token throughput"
-            goal={HIGHER_IS_BETTER}
-            unit="tok/s"
-            subtitle="Output tokens per second, all concurrent requests together"
-            xKey="concurrency"
-            xLabel={wording.axis}
-            data={chartData}
-            series={[{ key: "output_tokens_per_s", label: "Output tokens per second" }]}
-          />
-          <LineCard
-            info={EXPLAIN.ttft + "\n" + EXPLAIN.percentiles}
-            title="Time to first token"
-            goal={LOWER_IS_BETTER}
-            unit="ms"
-            subtitle="Wait until the first token arrives"
-            xKey="concurrency"
-            xLabel={wording.axis}
-            data={chartData}
-            series={[
-              { key: "ttft_ms_p50", label: "p50 (typical)" },
-              { key: "ttft_ms_p95", label: "p95" },
-              { key: "ttft_ms_p99", label: "p99 (slowest)" },
-            ]}
-          />
-        </div>
+      <Group title="Summary" sub="Throughput and the three waits: first token, between tokens, whole request" open>
         <div className="table-wrap">
           <table className="live">
             <thead>
@@ -1405,10 +1377,49 @@ function RequestResults({
             </tbody>
           </table>
         </div>
-      </Group>
-
-      <Group title="Latency and streaming" sub="Whole-request time, speed of one stream, requests per second">
-        <div className="grid-3">
+        <div className="grid-2 summary-charts">
+          <LineCard
+            info={EXPLAIN.throughput + "\n" + EXPLAIN.std}
+            title="Token throughput"
+            goal={HIGHER_IS_BETTER}
+            unit="tok/s"
+            subtitle="Output tokens per second, all concurrent requests together"
+            xKey="concurrency"
+            xLabel={wording.axis}
+            data={chartData}
+            series={[{ key: "output_tokens_per_s", label: "Output tokens per second" }]}
+          />
+          <LineCard
+            info={EXPLAIN.ttft + "\n" + EXPLAIN.percentiles}
+            title="Time to first token"
+            goal={LOWER_IS_BETTER}
+            unit="ms"
+            subtitle="Wait until the first token arrives"
+            xKey="concurrency"
+            xLabel={wording.axis}
+            data={chartData}
+            series={[
+              { key: "ttft_ms_p50", label: "p50 (typical)" },
+              { key: "ttft_ms_p95", label: "p95" },
+              { key: "ttft_ms_p99", label: "p99 (slowest)" },
+            ]}
+          />
+          <LineCard
+            info={EXPLAIN.itl + "\n" + EXPLAIN.percentiles}
+            title="Time between tokens"
+            goal={LOWER_IS_BETTER}
+            unit="ms"
+            subtitle="Gap between two tokens of one answer"
+            xKey="concurrency"
+            xLabel={wording.axis}
+            data={chartData}
+            decimals={2}
+            series={[
+              { key: "itl_ms_p50", label: "p50 (typical)" },
+              { key: "itl_ms_p95", label: "p95" },
+              { key: "itl_ms_p99", label: "p99 (slowest)" },
+            ]}
+          />
           <LineCard
             info={EXPLAIN.latency + "\n" + EXPLAIN.percentiles}
             title="Request latency"
@@ -1425,6 +1436,11 @@ function RequestResults({
               { key: "latency_ms_p99", label: "p99" },
             ]}
           />
+        </div>
+      </Group>
+
+      <Group title="Latency and streaming" sub="Speed of one stream, requests per second, more latency values">
+        <div className="grid-2">
           <LineCard
             info={EXPLAIN.stream}
             title="Speed of a single stream"

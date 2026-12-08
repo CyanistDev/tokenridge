@@ -577,6 +577,29 @@ textarea {
 details > summary {
   cursor: pointer;
   font-weight: 600;
+  list-style: none;
+}
+details > summary::-webkit-details-marker {
+  display: none;
+}
+/* One chevron for every fold: points right when closed, down when open. */
+details > summary::before {
+  content: "";
+  display: inline-block;
+  width: 0.4em;
+  height: 0.4em;
+  margin: 0 0.55em 0.12em 0.1em;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 0.15s ease;
+  opacity: 0.7;
+}
+details[open] > summary::before {
+  transform: rotate(45deg);
+}
+details > summary:hover::before {
+  opacity: 1;
 }
 
 /* ---------- engine options and code ---------- */
@@ -764,6 +787,13 @@ td {
 .grid-2.compare-wide {
   grid-template-columns: repeat(auto-fit, minmax(min(600px, 100%), 1fr));
 }
+/* Summary: four charts in two rows of two (never three plus one); one per row when too narrow. */
+.grid-2.summary-charts {
+  grid-template-columns: repeat(auto-fit, minmax(min(max(380px, calc(50% - 6px)), 100%), 1fr));
+}
+.grid-2.summary-charts.compare-wide {
+  grid-template-columns: repeat(auto-fit, minmax(min(max(600px, calc(50% - 6px)), 100%), 1fr));
+}
 .grid-3 {
   display: grid;
   gap: 12px;
@@ -774,7 +804,12 @@ td {
 }
 details.group > summary {
   font-size: 1.036rem;
-  padding: 2px 0;
+  margin: -6px -8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+}
+details.group > summary:hover {
+  background: var(--surface-2);
 }
 details.group .group-body {
   margin-top: 10px;
@@ -1154,11 +1189,12 @@ td.status-col {
   max-width: 17rem;
   white-space: normal;
 } /* room for "paused [Continue]" with "Auto continue in 42 min" under the button */
-/* Runs list: "Concurrency (Each prompt once)" wraps instead of widening the list at 1920. */
-th.load-col,
-td.load-col {
-  max-width: 10rem;
-  white-space: normal;
+/* Runs list: the load type on one line, what each level sends as a cut subline. */
+td.load-col .load-mode {
+  max-width: 11rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 table.live td.num {
   min-width: 118px;
@@ -1181,6 +1217,13 @@ td.test-col {
   width: 340px;
   min-width: 340px;
   max-width: 340px;
+}
+/* Settings -> Kubeconfigs has more columns: a narrower test column, so it fits at 1280 px. */
+th.kube-test-col,
+td.kube-test-col {
+  width: 230px;
+  min-width: 230px;
+  max-width: 230px;
 }
 .check-line {
   display: flex;

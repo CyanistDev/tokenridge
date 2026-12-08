@@ -801,7 +801,11 @@ async def propose_suite(app: AppClient, args: dict) -> Proposal:
         asked["prompt_set_ids"] = [asked.pop("prompt_set_id")]
     unknown_settings(asked, SuiteConfig)
     config = await suite_base(app, {**args, "config": asked})
-    config.update(asked)
+    # Nested settings (vllm, guidellm, aiperf) are merged, not replaced: {"vllm": {"interval_s": 2}} used to
+    # switch the server metrics off because "enabled" was missing.
+    for key, value in asked.items():
+        base = config.get(key)
+        config[key] = {**base, **value} if isinstance(base, dict) and isinstance(value, dict) else value
     prompts = config.get("prompts")
     typed = isinstance(prompts, list) and any(isinstance(p, str) and p.strip() for p in prompts)
     if not typed and not config.get("prompt_set_ids"):

@@ -18,26 +18,26 @@ from .db import AppSetting
 DEFAULTS: dict[str, dict] = {
     "suite_defaults": {
         "load_type": "concurrency",  # the load type a new suite starts with
-        "engine": "guidellm",
+        "engine": "aiperf",  # owner, 2026-12-06
         "max_tokens": 128,
         "concurrency_levels": [1, 2, 4, 8],
         "repetitions": 3,
+        # On (owner, 2026-12-06): a server without a /metrics page still runs; its run says "Not available".
         "vllm": {
-            "enabled": False,
+            "enabled": True,
             "interval_s": 1.0,
             "metrics": list(vllm_metrics.DEFAULT_METRICS),
-        },  # off unless chosen
+        },
         "unique_prompts": True,  # avoid prefix-cache hits (unique tag per request)
         "tags_per_level": True,  # ... with different tags at each level and repetition
         "random_order": True,  # prompts in a new random order at each level and repetition
-        # Starting values when a new suite's load type is "KV cache filling". Server metrics on:
-        # the cache hit rate is read from them. At least 2 repetitions (1 cold, 1+ warm).
+        # Starting values when a new suite's load type is "KV cache filling". At least 2 repetitions
+        # (1 cold, 1+ warm). Its server metrics are the "vllm" above: one setting for both (owner, 2026-12-06).
         "kv_cache": {
             "max_tokens": 16,
             "repetitions": 3,
             "cache_counts": [10, 20, 50, 100, 1000],
             "cache_concurrency": 1,
-            "vllm": {"enabled": True, "interval_s": 1.0, "metrics": list(vllm_metrics.DEFAULT_METRICS)},
         },
     },
     "storage": {"keep_details_days": 0},  # 0 = keep forever

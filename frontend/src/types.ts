@@ -459,9 +459,19 @@ export type Kubeconfig = {
   created_at: string;
 };
 
-/** One line of the Audit log page (GET /audit). details: the item as JSON before and after (an edit,
- *  with the names of the changed fields), only after (created) or only before (deleted); or other facts
- *  such as the ids of the runs started. Secrets are "(hidden)". */
+/** Settings -> Kubeconfigs, Test (POST /kubeconfigs/{id}/test): done on an agent with kubectl. */
+export type KubeconfigTest = {
+  ok: boolean;
+  server_version: string;
+  error: string;
+  /** `kubectl auth can-i --list` as kubectl prints it (a table), "" when it failed. */
+  permissions: string;
+  permissions_error: string;
+};
+
+/** A line's details (GET /audit/{id}): the item as JSON before and after (an edit, with the names of the
+ *  changed fields), only after (created) or only before (deleted); or other facts such as the ids of the
+ *  runs started. Secrets are "(hidden)". */
 export type AuditDetails = {
   before?: Record<string, unknown>;
   after?: Record<string, unknown>;
@@ -476,9 +486,12 @@ export type AuditEvent = {
   target_kind: string;
   target_id: number | null;
   target_name: string;
-  details: AuditDetails;
+  /** What its window shows; "" = no details. The list leaves the details out (they can be large). */
+  shows: "changes" | "item" | "deleted" | "details" | "";
   address: string;
 };
+/** One line with its details (GET /audit/{id}). */
+export type AuditLine = AuditEvent & { details: AuditDetails };
 /** Settings -> Audit log: the event types recorded and how long they are kept (GET / PUT /settings/audit). */
 export type AuditSettings = {
   enabled: boolean; // off by default

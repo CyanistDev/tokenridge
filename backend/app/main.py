@@ -117,6 +117,24 @@ def tick_new_default_metrics() -> None:
         db.commit()
 
 
+def share_server_metrics_defaults() -> None:
+    """Suite defaults had their own server metrics for KV cache filling until 2026-12-06; now one setting
+    is for both. Once, at start-up: on in either section stays on, and the KV cache one is removed."""
+    from .db import AppSetting
+
+    with SessionLocal() as db:
+        saved = db.get(AppSetting, "suite_defaults")
+        kv_cache = (saved.value.get("kv_cache") or {}) if saved else {}
+        if "vllm" not in kv_cache:
+            return
+        own = dict(kv_cache.pop("vllm") or {})
+        shared = dict(saved.value.get("vllm") or own)
+        shared["enabled"] = bool(shared.get("enabled") or own.get("enabled"))
+        shared["metrics"] = shared.get("metrics") or own.get("metrics") or []
+        saved.value = {**saved.value, "vllm": shared, "kv_cache": kv_cache}
+        db.commit()
+
+
 def move_prompts_to_sets() -> int:
     """Older versions saved single prompts; now suites use prompt sets. Once, at start-up:
       1. each saved prompt becomes a set with that one prompt (same name, text and author);
@@ -250,6 +268,7 @@ async def lifespan(_: FastAPI):
     seed_builtin_suites()  # easy MT-Bench and HumanEval suites (locked, can be cloned)
     upgrade_suites()
     tick_new_default_metrics()  # metrics that became defaults later are ticked once in Suite defaults
+    share_server_metrics_defaults()  # one server metrics setting for both load types (2026-12-06)
     with SessionLocal() as db:
         if not db.scalar(select(Suite.id).limit(1)):
             db.add(Suite(**EXAMPLE_SUITE))

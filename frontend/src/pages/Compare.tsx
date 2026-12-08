@@ -227,6 +227,11 @@ export const SECTIONS: { id: string; title: string; info: string; metrics: Metri
   },
 ];
 
+/** Summary charts: throughput and the three waits a user feels (typical request). */
+const SUMMARY_METRICS: Metric[] = ["throughput", "ttft", "itl", "latency"].map(
+  (id) => SECTIONS.find((section) => section.id === id)!.metrics[0],
+);
+
 /** The run's level with the highest output tokens per second. */
 function peakLevel(run: CompareRun): Level | undefined {
   return run.by_concurrency.reduce<Level | undefined>(
@@ -539,17 +544,17 @@ export function ComparePage() {
   // With concurrency and KV cache filling mixed: no chart sections; the box to choose a type comes first.
   const sections = [
     ...(mixed ? [{ id: "mixed", title: "Choose a type" }] : []),
-    { id: "summary", title: "Summary" },
     { id: "setup", title: "What was tested" },
+    { id: "summary", title: "Summary" },
     ...(mixed ? [] : SECTIONS),
   ];
 
   // Highlight the section that is on screen in the side menu.
-  const [active, setActive] = useState("summary");
+  const [active, setActive] = useState("setup");
   // The active one is the last section whose heading has scrolled past the top area.
   useEffect(() => {
     const update = () => {
-      let current = "summary";
+      let current = "setup";
       document.querySelectorAll<HTMLElement>(".compare-section").forEach((el) => {
         if (el.getBoundingClientRect().top <= 120) current = el.id;
       });
@@ -695,81 +700,6 @@ export function ComparePage() {
                 <MixedChartsBox runs={runs} />
               </section>
             )}
-            <section id="summary" className="compare-section stack">
-              <StillRunningNote runs={runs} />
-              <h2 className="m-0">Summary</h2>
-              <div className="muted small">
-                Each run at its <b>peak level</b>: the concurrency where it reached its highest output tokens per
-                second. {!mixed && "All levels are in the sections below."}
-                <Info
-                  text={
-                    "The main numbers: throughput, time to first token, time between tokens, request latency.\np50: the typical request.\np99: the slowest ones users notice."
-                  }
-                />
-              </div>
-              {/* Mixed test types: the large warning on top says enough. */}
-              {warnings.length > 0 && !mixed && (
-                <div className="alert warn-box">
-                  <b>⚠ Not a like-for-like comparison:</b>
-                  <ul style={{ margin: "4px 0 0", paddingLeft: 20 }}>
-                    {warnings.map((w) => (
-                      <li key={w}>{w}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-              <div className="card flush">
-                <div className="table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Run</th>
-                        <th className="num">
-                          Peak at
-                          <Info
-                            text={
-                              "The concurrency level where this run reached its highest output tokens per second (c = concurrent requests).\nThe other summary columns are measured at this level."
-                            }
-                          />
-                        </th>
-                        {summaryColumns.map((c) => (
-                          <th key={c.label} className="num">
-                            {c.label}
-                            <Info text={c.info} />
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {runs.map((run, i) => (
-                        <tr key={run.id}>
-                          <td>
-                            <RunCell run={run} index={i} />
-                          </td>
-                          <td className="num">
-                            {peaks[i]
-                              ? isCacheTest(run.config)
-                                ? `${fmt(peaks[i]!.concurrency, 0)} unique`
-                                : `c=${peaks[i]!.concurrency}`
-                              : "–"}
-                          </td>
-                          {summaryColumns.map((c, ci) => (
-                            <td
-                              key={c.label}
-                              className={"num" + (bestIndex(summaryValues[ci], c.better) === i ? " best" : "")}
-                            >
-                              {fmt(summaryValues[ci][i], c.decimals)}
-                              {c.label.startsWith("Errors") && summaryValues[ci][i] !== null ? "%" : ""}
-                            </td>
-                          ))}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </section>
-
             <section id="setup" className="compare-section stack">
               <h2 className="m-0">What was tested</h2>
               <div className="card flush">
@@ -821,6 +751,94 @@ export function ComparePage() {
                   </table>
                 </div>
               </div>
+              {/* Mixed test types: the large warning on top says enough. */}
+              {warnings.length > 0 && !mixed && (
+                <div className="alert warn-box">
+                  <b>⚠ Not a like-for-like comparison:</b>
+                  <ul style={{ margin: "4px 0 0", paddingLeft: 20 }}>
+                    {warnings.map((w) => (
+                      <li key={w}>{w}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </section>
+
+            <section id="summary" className="compare-section stack">
+              <StillRunningNote runs={runs} />
+              <h2 className="m-0">Summary</h2>
+              <div className="muted small">
+                Each run at its <b>peak level</b>: the concurrency where it reached its highest output tokens per
+                second. {!mixed && "The charts show every level."}
+                <Info
+                  text={
+                    "The main numbers: throughput, time to first token, time between tokens, request latency.\np50: the typical request.\np99: the slowest ones users notice."
+                  }
+                />
+              </div>
+              <div className="card flush">
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Run</th>
+                        <th className="num">
+                          Peak at
+                          <Info
+                            text={
+                              "The concurrency level where this run reached its highest output tokens per second (c = concurrent requests).\nThe other summary columns are measured at this level."
+                            }
+                          />
+                        </th>
+                        {summaryColumns.map((c) => (
+                          <th key={c.label} className="num">
+                            {c.label}
+                            <Info text={c.info} />
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {runs.map((run, i) => (
+                        <tr key={run.id}>
+                          <td>
+                            <RunCell run={run} index={i} />
+                          </td>
+                          <td className="num">
+                            {peaks[i]
+                              ? isCacheTest(run.config)
+                                ? `${fmt(peaks[i]!.concurrency, 0)} unique`
+                                : `c=${peaks[i]!.concurrency}`
+                              : "–"}
+                          </td>
+                          {summaryColumns.map((c, ci) => (
+                            <td
+                              key={c.label}
+                              className={"num" + (bestIndex(summaryValues[ci], c.better) === i ? " best" : "")}
+                            >
+                              {fmt(summaryValues[ci][i], c.decimals)}
+                              {c.label.startsWith("Errors") && summaryValues[ci][i] !== null ? "%" : ""}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+              {!mixed && (
+                <div className={"grid-2 summary-charts" + (levels.length >= WIDE_CARD_LEVELS ? " compare-wide" : "")}>
+                  {SUMMARY_METRICS.map((metric) => (
+                    <MetricCard
+                      key={metric.key}
+                      metric={metric}
+                      runs={runs}
+                      levels={levels}
+                      cacheTest={runs.every((r) => isCacheTest(r.config))}
+                    />
+                  ))}
+                </div>
+              )}
             </section>
 
             {!mixed &&

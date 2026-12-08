@@ -2,13 +2,22 @@
 
 "test" (Test connection): 1. the API lists its models, 2. a tiny chat completion answers,
 3. the metrics page can be read. "server_metrics": every metric the /metrics page offers.
+"kubeconfig" (Settings -> Kubeconfigs, Test): the cluster's version and what the kubeconfig may do.
 """
 
+import asyncio
+import json
+import os
+import shutil
+import tempfile
 import time
+from pathlib import Path
 
 import httpx
 
 from app import tls, vllm_metrics
+
+from . import tool_task
 
 KINDS = {"counters": "counter", "gauges": "gauge", "histograms": "histogram"}
 
@@ -18,6 +27,8 @@ def short(exc: Exception) -> str:
 
 
 async def run(job: dict, transport: httpx.AsyncBaseTransport | None = None) -> dict:
+    if job["what"] == "kubeconfig":
+        return await kubeconfig_test(job)
     headers = {"Authorization": f"Bearer {job['api_key']}"} if job["api_key"] else {}
     verify = tls.verify_setting(job["tls_verify"], job["ca_pems"])
     async with httpx.AsyncClient(verify=verify, transport=transport, timeout=10) as client:
@@ -101,3 +112,59 @@ async def connection_test(client: httpx.AsyncClient, job: dict, headers: dict) -
     except Exception as exc:
         result["metrics_error"] = short(exc)
     return result
+
+
+# ---- kubeconfig Test
+
+KUBE_SECONDS = 20  # each command; the app waits 45 s for both
+VERSION = ["version", "-o", "json", "--request-timeout=10s"]
+PERMISSIONS = ["auth", "can-i", "--list", "--request-timeout=10s"]
+
+
+async def kubeconfig_test(job: dict) -> dict:
+    """Two fixed kubectl commands (chosen here, never by a user) in a task's sandbox: the cluster's
+    version, and `auth can-i --list` (what the kubeconfig may do in its namespace)."""
+    folder = Path(tempfile.mkdtemp(prefix="kube-check-"))
+    try:
+        ca_bundle = tool_task.ca_bundle_for_tools(folder, os.getenv("TOKENRIDGE_CA_FILE", "").strip(), job["ca_pems"])
+        task = {"tool": "kubectl", "kubeconfig": job["kubeconfig"], "minutes": KUBE_SECONDS / 60}
+        version, permissions = await asyncio.gather(
+            *(
+                tool_task.run_words(task, words, ca_bundle, lambda: None, time.monotonic())
+                for words in (VERSION, PERMISSIONS)
+            )
+        )
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    version_ok, permissions_ok = version["status"] == "ok", permissions["status"] == "ok"
+    answer, said = split_json(version["output"])
+    return {
+        "ok": version_ok,
+        "server_version": (answer.get("serverVersion") or {}).get("gitVersion", "") if version_ok else "",
+        "error": "" if version_ok else problem(version, said),
+        "permissions": without_warnings(permissions["output"]) if permissions_ok else "",
+        "permissions_error": "" if permissions_ok else problem(permissions, permissions["output"]),
+    }
+
+
+def split_json(output: str) -> tuple[dict, str]:
+    """`kubectl version -o json` prints its JSON, then what it has to say (a version-skew warning, or why
+    the server did not answer): the JSON as a dict ({} when there is none) and the text after it."""
+    text = output.strip()
+    try:
+        answer, end = json.JSONDecoder().raw_decode(text)
+    except ValueError:
+        return {}, text
+    return (answer if isinstance(answer, dict) else {}), text[end:]
+
+
+def without_warnings(output: str) -> str:
+    return "\n".join(line for line in output.strip().splitlines() if not line.startswith("Warning:"))
+
+
+def problem(result: dict, said: str) -> str:
+    """Why a command failed, in kubectl's own first lines (warnings left out) when it said something."""
+    if result["status"] == "stopped":
+        return f"No answer within {KUBE_SECONDS} seconds"
+    lines = without_warnings(said).splitlines()[:3]
+    return "\n".join(lines)[:500] or result["error"]

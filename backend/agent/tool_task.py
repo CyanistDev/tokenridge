@@ -120,6 +120,12 @@ async def run(task: dict, ca_bundle: Path, check_cancel) -> dict:
         words = tool_commands.check(task["tool"], task["line"], bool(task.get("skip_cert_check")))
     except tool_commands.CommandRefused as exc:
         return _failed(f"Not allowed: {exc}", started_at)
+    return await run_words(task, words, ca_bundle, check_cancel, started_at)
+
+
+async def run_words(task: dict, words: list[str], ca_bundle: Path, check_cancel, started_at: float) -> dict:
+    """Run words that are already checked (a task's line), or chosen by the app itself (the kubeconfig
+    Test), in the task's own folder with a clean environment."""
     folder = Path(tempfile.mkdtemp(prefix="task-"))
     try:
         argv, env = _argv_and_env(task, words, folder, ca_bundle)

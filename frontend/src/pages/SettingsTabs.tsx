@@ -33,7 +33,8 @@ type SuiteDefaults = {
     repetitions: number;
     cache_counts: number[];
     cache_concurrency: number;
-    vllm: ServerMetricsOptions;
+    /** The same as the top-level vllm: one server metrics setting for both load types. */
+    vllm?: ServerMetricsOptions;
   };
 };
 
@@ -116,6 +117,7 @@ function DefaultsForm({ initial }: { initial: SuiteDefaults }) {
           />
         </Field>
       </div>
+      <ServerMetricsPicker value={values.vllm} onChange={(v) => set("vllm", v)} isNew={false} />
 
       <h3 className="m-0 mt-2 border-t border-border pt-4 text-base font-semibold">Speed under load (concurrency)</h3>
       <div className="form-grid">
@@ -139,7 +141,6 @@ function DefaultsForm({ initial }: { initial: SuiteDefaults }) {
         onPerLevel={(v) => set("tags_per_level", v)}
       />
       <RandomOrderSwitch checked={values.random_order ?? true} onChange={(v) => set("random_order", v)} />
-      <ServerMetricsPicker value={values.vllm} onChange={(v) => set("vllm", v)} isNew={false} />
 
       <h3 className="m-0 mt-2 border-t border-border pt-4 text-base font-semibold">KV cache filling</h3>
       <div className="muted small">
@@ -189,7 +190,6 @@ function DefaultsForm({ initial }: { initial: SuiteDefaults }) {
           />
         </Field>
       </div>
-      <ServerMetricsPicker value={values.kv_cache.vllm} onChange={(v) => setCache("vllm", v)} isNew={false} />
       <div className="row justify-end">
         <Button>Save defaults</Button>
       </div>
@@ -667,6 +667,7 @@ function TasksForm({ initial }: { initial: PauseSettings }) {
         </span>
       </label>
       <BashWarning />
+      <h3 className="m-0 mt-2 border-t border-border pt-4 text-base font-semibold">Pause</h3>
       <div className="field-label">
         <b>When nobody pressed Continue in time</b>
       </div>

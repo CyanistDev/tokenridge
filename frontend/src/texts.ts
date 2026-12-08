@@ -78,6 +78,7 @@ export const KUBECONFIG_TEXT = {
   what: "The file kubectl and helm use to reach a Kubernetes cluster and sign in. kubectl and helm tasks in New run pick one. The app stores it encrypted and sends it to the agent only while a task runs; it is never shown again.",
   content:
     "Paste the whole kubeconfig. Certificates and tokens must be written inside it (certificate-authority-data, client-certificate-data, client-key-data, token). Refused: sign-in programs (exec, auth-provider) and file paths, because they would run programs or read files on the agent.",
+  test: "Test: the chosen agent signs in to the cluster with this kubeconfig.\nCluster: the Kubernetes version it answers with.\nPermissions: what the kubeconfig may do in its namespace (kubectl auth can-i --list). Each row is a kind of item and the actions (verbs) allowed on it; * means all.\nThe agent you run tasks from must reach the cluster too.\nHover a result line to see a long error in full.",
 };
 
 /** kubectl / helm / curl tasks in New run. */

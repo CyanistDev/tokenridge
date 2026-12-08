@@ -16,6 +16,10 @@ export const loadTypeLabel = (c?: { load_type?: string; load_mode?: string } | n
       ? `Concurrency (${LOAD_MODE_NAMES[c.load_mode]})`
       : "Concurrency";
 
+/** What each concurrency level sends ("Each prompt once"), or "" for KV cache filling and older runs. */
+export const loadModeName = (c?: { load_type?: string; load_mode?: string } | null) =>
+  !isCacheTest(c) && c?.load_mode ? (LOAD_MODE_NAMES[c.load_mode] ?? "") : "";
+
 /** "Each level sends" choices by their saved value, as the suite window names them. */
 const LOAD_MODE_NAMES: Record<string, string> = {
   prompts: "Each prompt once",

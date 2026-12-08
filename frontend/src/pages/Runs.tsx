@@ -4,6 +4,8 @@ import { api, can } from "../api";
 import { NAME_MAX, TEXT_MAX, ENGINE_LABELS } from "../constants";
 import {
   levelsText,
+  isCacheTest,
+  loadModeName,
   loadTypeLabel,
   statusLabel,
   pauseWaitNote,
@@ -536,7 +538,23 @@ export function RunsPage({ user }: { user: User }) {
       },
     },
     { key: "suite", label: "Suite", value: (r) => r.suite_name, wrap: true, pick: "shown" },
-    { key: "load_type", label: "Load type", value: (r) => loadTypeLabel(r), className: "load-col", pick: "shown" },
+    {
+      key: "load_type",
+      label: "Load type",
+      value: (r) => loadTypeLabel(r),
+      className: "load-col",
+      pick: "shown",
+      render: (r) => (
+        <>
+          {isCacheTest(r) ? "KV cache filling" : "Concurrency"}
+          {loadModeName(r) && (
+            <div className="muted small load-mode" title={loadModeName(r)}>
+              {loadModeName(r)}
+            </div>
+          )}
+        </>
+      ),
+    },
     {
       key: "engine",
       label: "Engine",

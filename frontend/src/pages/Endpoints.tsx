@@ -7,6 +7,7 @@ import { AGENT_TEXT } from "../texts";
 import {
   AgentSelect,
   CharCount,
+  CheckLine,
   Column,
   DataTable,
   ErrorBox,
@@ -38,17 +39,6 @@ type TestResult = {
 };
 
 /** One line of the test result: ✓ or ✗, what was checked, and the detail (long errors are cut; hover for all). */
-function Check({ ok, label, detail }: { ok: boolean; label: string; detail: string }) {
-  return (
-    <div className="check-line" title={detail}>
-      <span className={"check-mark " + (ok ? "good" : "bad")} aria-label={ok ? "passed" : "failed"}>
-        {ok ? "✓" : "✗"}
-      </span>
-      <b>{label}</b> <span className="muted">{detail}</span>
-    </div>
-  );
-}
-
 /** Run the three checks; a failed request is shown as a failed test. */
 function runTest(path: string, agentId: number | null, body?: unknown): Promise<TestResult> {
   return api<TestResult>(path + (agentId === null ? "" : `?agent_id=${agentId}`), "POST", body).catch(
@@ -84,13 +74,13 @@ function TestLines({ result, metricsUrl }: { result: TestResult | "busy" | undef
   const metricsError = metricsUrl ? `${result.metrics_error} · ${metricsUrl}` : result.metrics_error;
   return (
     <>
-      <Check
+      <CheckLine
         ok={result.ok}
         label="Models"
         detail={result.ok ? result.models.join(", ") || "none listed" : result.error}
       />
-      <Check ok={result.chat_ok} label="Chat" detail={chat} />
-      <Check
+      <CheckLine ok={result.chat_ok} label="Chat" detail={chat} />
+      <CheckLine
         ok={result.metrics_ok}
         label="Metrics"
         detail={result.metrics_ok ? `${result.metrics_count} server metrics` : metricsError}

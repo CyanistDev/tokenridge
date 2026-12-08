@@ -109,6 +109,7 @@ SKIPPED = {
     ("POST", "/api/settings/sso/test"),
     ("POST", "/api/endpoints/test"),
     ("POST", "/api/endpoints/{endpoint_id}/test"),
+    ("POST", "/api/kubeconfigs/{kubeconfig_id}/test"),
     ("POST", "/api/suites/command-file"),
     ("POST", "/api/suites/command-preview"),
     ("POST", "/api/schedules/cron-preview"),
@@ -355,6 +356,9 @@ def _shown_value(value: Any, where: str, changed_secrets: set[str]) -> Any:
     if isinstance(value, dict):
         return _shown(value, changed_secrets, where + ".")
     if isinstance(value, list):
+        size = len(json.dumps(value))
+        if size > LONG_JSON:
+            return f"(not kept: {len(value):,} items, {size:,} characters)"
         return [_shown_value(v, where, changed_secrets) for v in value]
     size = len(json.dumps(value))
     return value if size <= LONG_JSON else f"(not kept: {size:,} characters)"

@@ -15,7 +15,7 @@ ARG KUBECTL_VERSION=v1.37.3
 ARG HELM_VERSION=v4.3.2
 # Base images at exact versions, so a rebuild never picks up a new base by itself. To update, change
 # these, rebuild, and scan both images with Trivy.
-ARG NODE_IMAGE=node:22.23.5-alpine3.24
+ARG NODE_IMAGE=node:22.23.5-alpine3.25
 ARG PYTHON_IMAGE=python:3.12.16-slim-trixie
 
 # ---- Stage 1: build the web UI ----

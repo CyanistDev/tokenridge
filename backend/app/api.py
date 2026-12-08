@@ -429,6 +429,11 @@ AUDIT_SHOWN = 5000  # the newest lines on the Audit log page
 
 
 def audit_out(event: AuditEvent) -> dict:
+    """One line for the list: what its window shows, not the details themselves (an item before and after
+    can be large; GET /audit/{id} gives them)."""
+    details = event.details or {}
+    shows = "changes" if "before" in details and "after" in details else ""
+    shows = shows or ("item" if "after" in details else "deleted" if "before" in details else "")
     return {
         "id": event.id,
         "at": iso(event.at),
@@ -437,7 +442,7 @@ def audit_out(event: AuditEvent) -> dict:
         "target_kind": event.target_kind,
         "target_id": event.target_id,
         "target_name": event.target_name,
-        "details": event.details or {},
+        "shows": shows or ("details" if details else ""),
         "address": event.address,
     }
 
@@ -472,6 +477,13 @@ def list_audit(db: SessionDep, _: AdminUser, limit: Annotated[int, Query(ge=1, l
         "total": db.scalar(select(func.count(AuditEvent.id))),
         "enabled": settings_store.get_setting(db, "audit")["enabled"],
     }
+
+
+@router.get("/audit/{event_id}")
+def get_audit_line(event_id: int, db: SessionDep, _: AdminUser):
+    """One line with its details: the item before and after, the fields that changed."""
+    event = get_or_404(db, AuditEvent, event_id)
+    return {**audit_out(event), "details": event.details or {}}
 
 
 # ------------------------------------------------------------------ settings: SSO (admin)
@@ -646,6 +658,15 @@ def update_kubeconfig(kubeconfig_id: int, body: KubeconfigPatch, db: SessionDep,
     return kubeconfig_out(item)
 
 
+@router.post("/kubeconfigs/{kubeconfig_id}/test")
+async def test_kubeconfig(kubeconfig_id: int, db: SessionDep, _: AdminUser, agent_id: int | None = None):
+    """On the chosen agent: the cluster's version and what this kubeconfig may do (kubectl auth can-i --list)."""
+    item = get_or_404(db, Kubeconfig, kubeconfig_id)
+    agent = checking_agent(db, agent_id)
+    job = {"what": "kubeconfig", "kubeconfig": item.content, "ca_pems": agent_api.trusted_pems(db)}
+    return await check_on_agent(db, agent, job, seconds=45)
+
+
 @router.delete("/kubeconfigs/{kubeconfig_id}")
 def delete_kubeconfig(kubeconfig_id: int, db: SessionDep, _: AdminUser):
     """Tasks that use it fail with a clear reason when they run."""
@@ -806,6 +827,11 @@ def delete_endpoint(endpoint_id: int, db: SessionDep, _: AdminUser):
 
 async def check_through_agent(db: Session, endpoint: Endpoint, agent_id: int | None, what: str) -> dict:
     """An endpoint check, done by an agent (the same network path a benchmark uses)."""
+    agent = checking_agent(db, agent_id)
+    return await check_on_agent(db, agent, {**agent_api.endpoint_job(db, endpoint), "what": what})
+
+
+def checking_agent(db: Session, agent_id: int | None) -> Agent:
     if agent_id is None:
         raise HTTPException(409, "Pick an agent to check from: checks run on an agent (Settings -> Agents)")
     agent = db.get(Agent, agent_id)
@@ -813,13 +839,16 @@ async def check_through_agent(db: Session, endpoint: Endpoint, agent_id: int | N
         raise HTTPException(404, "That agent no longer exists")
     if agents.agent_status(db, agent) in ("offline", "off", "needs_token"):
         raise HTTPException(503, f"The agent '{agent.name}' is offline, turned off or needs a sign-up token")
-    job = {**agent_api.endpoint_job(db, endpoint), "what": what}
+    return agent
+
+
+async def check_on_agent(db: Session, agent: Agent, job: dict, seconds: int = 30) -> dict:
     agent_id, agent_name = agent.id, agent.name
     db.close()  # the wait below can take 30 s: give the connection back to the pool first
     try:
-        return await dispatcher.ask_check(agent_id, job)
+        return await dispatcher.ask_check(agent_id, job, timeout=seconds)
     except TimeoutError:
-        raise HTTPException(504, f"The agent '{agent_name}' did not answer within 30 seconds") from None
+        raise HTTPException(504, f"The agent '{agent_name}' did not answer within {seconds} seconds") from None
 
 
 @router.post("/endpoints/test")
@@ -1515,7 +1544,7 @@ class KvCacheDefaultsIn(BaseModel):
     repetitions: int = Field(ge=2, le=50)  # repetition 1 only fills the cache
     cache_counts: list[int] = Field(min_length=1, max_length=20)
     cache_concurrency: int = Field(ge=1, le=10000)
-    vllm: ServerMetricsOptions
+    vllm: ServerMetricsOptions | None = None  # not kept: the suite defaults' one server metrics setting
 
     _counts = field_validator("cache_counts")(SuiteConfig.valid_counts.__func__)
 
@@ -1537,14 +1566,22 @@ class SuiteDefaultsIn(BaseModel):
     _levels = field_validator("concurrency_levels")(SuiteConfig.valid_levels.__func__)
 
 
+def suite_defaults_out(defaults: dict) -> dict:
+    """One server metrics setting for both load types (owner, 2026-12-06): the KV cache section gets the
+    same one, so the suite window and the AI assistant read it there as before."""
+    return {**defaults, "kv_cache": {**defaults["kv_cache"], "vllm": defaults["vllm"]}}
+
+
 @router.get("/settings/suite-defaults")
 def get_suite_defaults(db: SessionDep, _: ReaderUser):
-    return settings_store.get_setting(db, "suite_defaults")
+    return suite_defaults_out(settings_store.get_setting(db, "suite_defaults"))
 
 
 @router.put("/settings/suite-defaults")
 def put_suite_defaults(body: SuiteDefaultsIn, db: SessionDep, _: AdminUser):
-    return settings_store.save_setting(db, "suite_defaults", body.model_dump(exclude_none=True))
+    values = body.model_dump(exclude_none=True)
+    values.get("kv_cache", {}).pop("vllm", None)
+    return suite_defaults_out(settings_store.save_setting(db, "suite_defaults", values))
 
 
 class StorageIn(BaseModel):

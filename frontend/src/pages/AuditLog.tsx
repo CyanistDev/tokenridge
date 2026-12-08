@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Link } from "react-router";
 import { api } from "../api";
 import { fmt, fmtDate } from "../format";
-import { AuditEvent } from "../types";
+import { AuditDetails, AuditEvent, AuditLine } from "../types";
 import { Column, DataTable, ErrorBox, Info, Modal, useLoad } from "../components";
 import { useAiPage } from "../ai";
 import { Button } from "@/components/ui/button";
@@ -47,39 +47,47 @@ function JsonView({ item, changed }: { item: Item; changed: string[] }) {
   );
 }
 
+/** The line's details, loaded when its window opens (the list leaves them out: they can be large). */
 function ChangesWindow({ event, onClose }: { event: AuditEvent; onClose: () => void }) {
-  const { before, after, changed = [], ...other } = event.details;
+  const line = useLoad(() => api<AuditLine>(`/audit/${event.id}`), [event.id]);
   return (
     <Modal title={`${event.action}: ${itemText(event) || fmtDate(event.at)}`} onClose={onClose} wide>
-      <div className="stack">
-        {changed.length > 0 && <div className="muted small">Highlighted: what changed ({changed.join(", ")}).</div>}
-        <div className={before && after ? "json-pair" : ""}>
-          {before && (
-            <div>
-              <b>Before</b>
-              <JsonView item={before} changed={changed} />
-            </div>
-          )}
-          {after && (
-            <div>
-              <b>After</b>
-              <JsonView item={after} changed={changed} />
-            </div>
-          )}
-        </div>
-        {Object.keys(other).length > 0 && <JsonView item={other} changed={[]} />}
-      </div>
+      <ErrorBox error={line.error} />
+      {line.data ? <Changes details={line.data.details} /> : !line.error && <div className="muted">Loading…</div>}
     </Modal>
   );
 }
 
-function buttonText(event: AuditEvent): string {
-  const { before, after } = event.details;
-  if (before && after) return "Show changes";
-  if (after) return "Show item";
-  if (before) return "Show deleted item";
-  return "Show details";
+function Changes({ details }: { details: AuditDetails }) {
+  const { before, after, changed = [], ...other } = details;
+  return (
+    <div className="stack">
+      {changed.length > 0 && <div className="muted small">Highlighted: what changed ({changed.join(", ")}).</div>}
+      <div className={before && after ? "json-pair" : ""}>
+        {before && (
+          <div>
+            <b>Before</b>
+            <JsonView item={before} changed={changed} />
+          </div>
+        )}
+        {after && (
+          <div>
+            <b>After</b>
+            <JsonView item={after} changed={changed} />
+          </div>
+        )}
+      </div>
+      {Object.keys(other).length > 0 && <JsonView item={other} changed={[]} />}
+    </div>
+  );
 }
+
+const BUTTON_TEXT = {
+  changes: "Show changes",
+  item: "Show item",
+  deleted: "Show deleted item",
+  details: "Show details",
+};
 
 export function AuditLogPage() {
   const { data, error } = useLoad(() => api<AuditList>("/audit"), []);
@@ -115,9 +123,9 @@ export function AuditLogPage() {
       noFilter: true,
       noSort: true,
       render: (e) =>
-        Object.keys(e.details).length > 0 ? (
+        e.shows ? (
           <Button variant="outline" size="sm" onClick={() => setOpen(e)}>
-            {buttonText(e)}
+            {BUTTON_TEXT[e.shows]}
           </Button>
         ) : (
           <span className="muted">–</span>
