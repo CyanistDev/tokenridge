@@ -22,7 +22,17 @@ export async function api<T = any>(
     body: body !== undefined ? JSON.stringify(body) : undefined,
     credentials: "same-origin",
   });
-  return answerOf<T>(response, path);
+  const answer = await answerOf<T>(response, path);
+  if (method !== "GET") announceIfShared(path);
+  return answer;
+}
+
+/** Lists that parts of a page share (useLoad's share): a change to one marks the shared copy old, so the
+ *  next part that shows it reads it again (main.tsx). */
+export const SHARED_LISTS_CHANGED = "shared-lists-changed";
+const SHARED_LISTS = ["/prompt-sets", "/endpoints"];
+function announceIfShared(path: string) {
+  if (SHARED_LISTS.some((list) => path.startsWith(list))) window.dispatchEvent(new Event(SHARED_LISTS_CHANGED));
 }
 
 /** Send a file as the request body (a picture for a prompt), with its own type. */
@@ -82,7 +92,10 @@ export async function downloadFile(path: string, filename: string, method = "GET
 
 /** Endpoints were added, changed or deleted: lists kept open elsewhere (the AI assistant's) load again. */
 export const ENDPOINTS_CHANGED = "endpoints-changed";
-export const announceEndpointsChanged = () => window.dispatchEvent(new Event(ENDPOINTS_CHANGED));
+export const announceEndpointsChanged = () => {
+  window.dispatchEvent(new Event(ENDPOINTS_CHANGED));
+  window.dispatchEvent(new Event(SHARED_LISTS_CHANGED)); // an AI card may also have added a prompt set
+};
 
 /** Save text the page already has as a file in the browser's downloads. */
 export function saveTextFile(text: string, filename: string): void {

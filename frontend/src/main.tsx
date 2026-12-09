@@ -2,7 +2,7 @@ import { FormEvent, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, NavLink, Navigate, Route, Routes } from "react-router";
-import { api, basicHeader, can } from "./api";
+import { api, basicHeader, can, SHARED_LISTS_CHANGED } from "./api";
 import { DOCS_URL } from "./constants";
 import { User } from "./types";
 import { ErrorBox, Field, useDialog } from "./components";
@@ -155,6 +155,11 @@ function App() {
     window.addEventListener("signed-out", signedOut);
     return () => window.removeEventListener("signed-out", signedOut);
   }, []);
+  // Signed out (or not yet in): forget every loaded list, so the next user never sees the last one's
+  // (the shared lists are kept for a few seconds; signing out does not reload the page).
+  useEffect(() => {
+    if (!user) queryClient.clear();
+  }, [user]);
 
   // Theme: "system" follows the operating system; light/dark are stored in the browser.
   const [theme, setTheme] = useState<Theme>(() => (localStorage.getItem("theme") as Theme) || "system");
@@ -330,6 +335,8 @@ function App() {
 
 // TanStack Query keeps the data pages load (see useLoad in components.tsx).
 const queryClient = new QueryClient();
+// A saved or deleted prompt set or endpoint: the shared lists are read again where shown, later elsewhere.
+window.addEventListener(SHARED_LISTS_CHANGED, () => queryClient.invalidateQueries({ queryKey: ["shared"] }));
 createRoot(document.getElementById("root")!).render(
   <QueryClientProvider client={queryClient}>
     <BrowserRouter>

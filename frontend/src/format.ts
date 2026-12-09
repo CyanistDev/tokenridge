@@ -92,9 +92,18 @@ export function statusOfSet(runs: { status: string }[]): string {
   return has("failed") ? "failed" : "cancelled";
 }
 
+// One formatter per number of decimals: toLocaleString with options builds a new one on every call, which
+// took 0.8 s for the 10,000 numbers of a 5,000-prompt set (CPU 4× slower).
+const numberFormats = new Map<number, Intl.NumberFormat>();
+
 export function fmt(value: number | null | undefined, decimals = 1): string {
   if (value === null || value === undefined || Number.isNaN(value)) return "–";
-  return value.toLocaleString("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+  let format = numberFormats.get(decimals);
+  if (!format) {
+    format = new Intl.NumberFormat("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+    numberFormats.set(decimals, format);
+  }
+  return format.format(value);
 }
 
 /** The one way dates are shown: always day.month.year and a 24-hour clock, whatever the

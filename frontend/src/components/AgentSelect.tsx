@@ -17,6 +17,15 @@ const STATUS_HINT: Record<AgentName["status"], string> = {
 /** Agents that start a test right away (busy ones queue it, which is normal). */
 const READY: AgentName["status"][] = ["online", "busy"];
 
+/** Shown where an agent's TokenRidge version is not the app's (Settings → Agents, every agent picker). */
+export function AgentVersionWarning({ appVersion, agentVersion }: { appVersion: string; agentVersion: string | null }) {
+  return (
+    <span className="hint warn-text small">
+      ⚠ Agent version mismatch! App version: {appVersion}, Agent version: {agentVersion}
+    </span>
+  );
+}
+
 /** Agents that can take work: every one except those turned off. */
 export function usableAgents(agents: AgentName[] | null): AgentName[] {
   return (agents ?? []).filter((a) => a.status !== "off");
@@ -55,6 +64,7 @@ export function AgentSelect({
   }));
   const chosen = (agents.data ?? []).find((a) => a.id === value);
   const warning = chosen && !READY.includes(chosen.status) ? STATUS_HINT[chosen.status] : "";
+  const versionDiffers = !!chosen?.agent_version_differs;
   const picker = (
     <SearchSelect
       options={options}
@@ -69,13 +79,16 @@ export function AgentSelect({
       required={required}
     />
   );
-  if (!warning) return picker;
-  // A small warning above the picker: the chosen agent is not online, so tests wait.
+  if (!warning && !versionDiffers) return picker;
+  // Small warnings above the picker: the chosen agent is not online (tests wait), or its version is not the app's.
   return (
-    <div className={compact ? "inline-flex items-center gap-2" : "stack-tight"}>
-      <span className="hint warn-text small">
-        ⚠ {chosen?.name}: {warning}
-      </span>
+    <div className={compact ? "inline-flex items-center gap-2 flex-wrap" : "stack-tight"}>
+      {warning && (
+        <span className="hint warn-text small">
+          ⚠ {chosen?.name}: {warning}
+        </span>
+      )}
+      {versionDiffers && <AgentVersionWarning appVersion={chosen.app_version} agentVersion={chosen.agent_version} />}
       {picker}
     </div>
   );

@@ -391,7 +391,7 @@ function EndpointForm({
 }
 
 export function EndpointsPage({ user }: { user: User }) {
-  const { data, error, reload, setError } = useLoad(() => api<Endpoint[]>("/endpoints"), []);
+  const { data, error, reload, setError } = useLoad(() => api<Endpoint[]>("/endpoints"), [], 0, "endpoints");
   const dialog = useDialog();
   const [editing, setEditing] = useState<Endpoint | null | "new">(null);
   useAiPage("Endpoints");

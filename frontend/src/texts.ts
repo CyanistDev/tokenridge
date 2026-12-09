@@ -43,6 +43,8 @@ export const AGENT_TEXT = {
     "Custom tokens can only be made when SECURE_AGENTS=true. It is off now: connect new agents with AGENT_SIGNUP_TOKEN from the app's .env file.",
   signup:
     "A one-time code for the agent's first contact. The agent keeps it in its settings and gets a fresh key from it every time it starts. Shown only now: copy it.",
+  agentVersion:
+    'The TokenRidge version the agent was built from. Keep it the same as this app: an older or newer agent may not know every setting the app sends.\n"dev": an agent built from the source without a version number; it is not compared.',
   versions:
     "Versions of GuideLLM and AIPerf in that agent. A different version than this app was built for can change the numbers a little.",
 };

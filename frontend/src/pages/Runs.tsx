@@ -100,7 +100,7 @@ function NewRunForm({
   editOf?: number;
 }) {
   const suites = useLoad(() => api<Suite[]>("/suites?brief=true"), []);
-  const endpoints = useLoad(() => api<Endpoint[]>("/endpoints"), []);
+  const endpoints = useLoad(() => api<Endpoint[]>("/endpoints"), [], 0, "endpoints");
   const [name, setName] = useState(clone?.name ?? "");
   const [suiteId, setSuiteId] = useState<number | "">(clone?.suite_id ?? "");
   const [entries, setEntries] = useState<EntryRow[]>(() => (clone ? entriesToRows(clone.entries) : []));
@@ -537,7 +537,22 @@ export function RunsPage({ user }: { user: User }) {
         );
       },
     },
-    { key: "suite", label: "Suite", value: (r) => r.suite_name, wrap: true, pick: "shown" },
+    {
+      key: "suite",
+      label: "Suite",
+      value: (r) => r.suite_name,
+      wrap: true,
+      pick: "shown",
+      // Opens the suite in Test suites (a deleted suite has no id: plain text).
+      render: (r) =>
+        r.suite_id ? (
+          <Link to={`/suites?suite=${r.suite_id}`} onClick={(e) => e.stopPropagation()}>
+            {r.suite_name}
+          </Link>
+        ) : (
+          r.suite_name
+        ),
+    },
     {
       key: "load_type",
       label: "Load type",

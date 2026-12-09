@@ -88,6 +88,7 @@ from .scheduling import (
     pictures_per_prompt,
     preset_cron,
     resolve_prompts,
+    resolve_system_prompt,
     schedule_cron,
     schedule_entries,
     system_prompt_source_of,
@@ -912,6 +913,13 @@ class AgentPatch(BaseModel):
     enabled: bool | None = None
 
 
+def agent_version_differs(agent: Agent) -> bool:
+    """The agent reports another TokenRidge version than this app's. "dev" (an agent built without a version)
+    and a missing value are unknown, not a mismatch."""
+    version = (agent.versions or {}).get("agent")
+    return bool(version) and version != "dev" and version != config.APP_VERSION
+
+
 def agent_out(db: Session, agent: Agent) -> dict:
     """An agent for the Agents section; never its key or sign-up token."""
     built_for = {engine: engines.engine_version(engine) for engine in engines.ADAPTERS}
@@ -926,6 +934,8 @@ def agent_out(db: Session, agent: Agent) -> dict:
         "last_contact_at": iso(agent.last_contact_at),
         "last_address": agent.last_address,
         "versions": reported,
+        "app_version": config.APP_VERSION,
+        "agent_version_differs": agent_version_differs(agent),
         "versions_differ": any(reported.get(k) and reported[k] != v for k, v in built_for.items()),
         "created_by": agent.created_by,
         "created_at": iso(agent.created_at),
@@ -945,9 +955,16 @@ def list_agents(db: SessionDep, _: AdminUser):
 
 @router.get("/agents/names")
 def list_agent_names(db: SessionDep, _: ReaderUser):
-    """Names and status only, for the agent pickers (New run, Check from)."""
+    """Names, status and the version check, for the agent pickers (New run, Check from)."""
     return [
-        {"id": a.id, "name": a.name, "status": agents.agent_status(db, a)}
+        {
+            "id": a.id,
+            "name": a.name,
+            "status": agents.agent_status(db, a),
+            "agent_version": (a.versions or {}).get("agent"),
+            "app_version": config.APP_VERSION,
+            "agent_version_differs": agent_version_differs(a),
+        }
         for a in db.scalars(select(Agent).order_by(Agent.name))
     ]
 
@@ -1446,7 +1463,7 @@ class SuiteConfig(BaseModel):
     # share their beginning (engines.stage_tags). Off for suites saved before it existed;
     # new suites get it from Settings -> Suite defaults (on).
     unique_prompts: bool = False
-    # With unique_prompts: "Each level and repetition has different tags": new tags for every
+    # With unique_prompts: "Each level has different tags": new tags for every
     # level of every repetition (every stage), not only every repetition, so no stage can hit the
     # cache with another stage's prompts. Off for suites saved before it existed.
     tags_per_level: bool = False
@@ -1689,18 +1706,21 @@ class SuiteIn(BaseModel):
     config: SuiteConfig
 
 
-def suite_out(s: Suite, db: Session) -> dict:
-    # Saved prompts are shown with their current text.
+def suite_out_fields(s: Suite) -> dict:
     return {
         "id": s.id,
         "name": s.name,
         "description": s.description,
         "locked": bool(s.locked),
-        "config": resolve_prompts(db, s.config),
         "created_by": s.created_by,
         "created_at": iso(s.created_at),
         "updated_at": iso(s.updated_at),
     }
+
+
+def suite_out(s: Suite, db: Session) -> dict:
+    # Saved prompts are shown with their current text.
+    return {**suite_out_fields(s), "config": resolve_prompts(db, s.config)}
 
 
 def suite_config(body_config: "SuiteConfig", db: Session) -> dict:
@@ -1736,26 +1756,45 @@ def list_engines(_: ReaderUser):
 @router.get("/suites")
 def list_suites(db: SessionDep, _: ReaderUser, brief: bool = False):
     # brief=true (the lists in the browser): the prompt texts are left out and only counted; GET /suites/{id}
-    # gives one suite in full.
-    suites = [suite_out(s, db) for s in listed_order(db.scalars(select(Suite)).all())]
-    return [brief_suite(s) for s in suites] if brief else suites
+    # gives one suite for its window.
+    rows = listed_order(db.scalars(select(Suite)).all())
+    if brief:
+        sizes = prompt_set_sizes(db)
+        return [brief_suite(s, db, sizes) for s in rows]
+    return [suite_out(s, db) for s in rows]
 
 
-def brief_suite(suite: dict) -> dict:
-    full = suite["config"]
-    config = {
-        **full,
-        "prompts": [],
-        "prompt_count": len(full.get("prompts") or []),
-        "prompt_images": [],
-        "picture_count": sum(len(ids) for ids in full.get("prompt_images") or []),
-    }
-    return {**suite, "config": config}
+def prompt_set_sizes(db: Session, ids: list[int] | None = None) -> dict[int, tuple[int, int]]:
+    """prompt set id -> (prompts, pictures), each set read once however many suites use it."""
+    query = select(PromptSet) if ids is None else select(PromptSet).where(PromptSet.id.in_(ids))
+    return {s.id: (len(s.prompts or []), sum(len(p) for p in pictures_per_prompt(s))) for s in db.scalars(query)}
+
+
+def brief_suite(suite: Suite, db: Session, set_sizes: dict[int, tuple[int, int]]) -> dict:
+    """A suite without its prompt texts, only counted: the same as suite_out with the texts emptied, but a
+    suite of prompt sets is counted from set_sizes instead of copying every text of its sets."""
+    config = {k: v for k, v in resolve_system_prompt(db, suite.config).items() if k != "prompt_images"}
+    if config.get("prompt_source") == "saved":
+        # A set listed twice counts twice and a deleted set not at all, as in resolve_prompts.
+        sizes = [set_sizes[i] for i in config.get("prompt_set_ids") or [] if i in set_sizes]
+        prompt_count, picture_count = sum(n for n, _ in sizes), sum(p for _, p in sizes)
+    else:
+        prompt_count, picture_count = len(config.get("prompts") or []), 0
+    config.update(prompts=[], prompt_count=prompt_count, prompt_images=[], picture_count=picture_count)
+    return {**suite_out_fields(suite), "config": config}
+
+
+def window_suite(suite: Suite, db: Session) -> dict:
+    """One suite for its window. A suite of prompt sets comes without the texts: the window shows the sets
+    (a set of 5,000 prompts made 4.6 MB). Own prompts come in full: the window edits them."""
+    if suite.config.get("prompt_source") == "saved":
+        return brief_suite(suite, db, prompt_set_sizes(db, suite.config.get("prompt_set_ids") or []))
+    return suite_out(suite, db)
 
 
 @router.get("/suites/{suite_id}")
 def get_suite(suite_id: int, db: SessionDep, _: ReaderUser):
-    return suite_out(get_or_404(db, Suite, suite_id), db)
+    return window_suite(get_or_404(db, Suite, suite_id), db)
 
 
 def editable_suite(db: Session, suite_id: int) -> Suite:
@@ -1783,7 +1822,7 @@ def clone_suite(suite_id: int, db: SessionDep, user: TesterUser):
     copy = Suite(name=name, description=source.description, config=dict(source.config), created_by=user.username)
     db.add(copy)
     commit(db, "suite")
-    return suite_out(copy, db)
+    return window_suite(copy, db)  # opens in the suite window
 
 
 @router.post("/suites")

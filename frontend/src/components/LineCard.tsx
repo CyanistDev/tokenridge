@@ -1,11 +1,29 @@
 // Line charts with the hover panel and legend, and values against the average.
-import { CartesianGrid, ErrorBar, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { useEffect, useState } from "react";
+import { CartesianGrid, ErrorBar, Line, LineChart, Tooltip, XAxis, YAxis } from "recharts";
 import { fmt } from "../format";
 import { Info } from "./Info";
 
 export const SERIES_COLORS = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `var(--series-${n})`);
 
 export type Series = { key: string; label: string; dashed?: boolean };
+
+const CHART_HEIGHT = 210;
+
+/** The width of a chart's box, told by a ResizeObserver after the page's own layout. Recharts'
+ *  ResponsiveContainer asks for it instead, which makes the browser lay out the page again for every
+ *  chart (Compare, 25 charts: 219 ms at CPU 4×). Also follows the window size, like before. */
+function useBoxWidth() {
+  const [box, setBox] = useState<HTMLDivElement | null>(null);
+  const [width, setWidth] = useState(0);
+  useEffect(() => {
+    if (!box) return;
+    const observer = new ResizeObserver(([entry]) => setWidth(Math.round(entry.contentRect.width)));
+    observer.observe(box);
+    return () => observer.disconnect();
+  }, [box]);
+  return { ref: setBox, width };
+}
 
 /** One point of a chart: the x value and each series' value, with `_std`, `_min`, `_max` and `_n` when repeated. */
 export type ChartRow = Record<string, number | null | undefined>;
@@ -150,6 +168,7 @@ export function LineCard({
   better?: "high" | "low";
 }) {
   // Each series keeps its colour by its place in the full list, also when others are hidden.
+  const box = useBoxWidth();
   const colorOf = (s: Series) => SERIES_COLORS[series.indexOf(s) % SERIES_COLORS.length];
   const visible = series.filter((s) => data.some((row) => row[s.key] !== null && row[s.key] !== undefined));
   // The hover panel shows the x value as written on the axis.
@@ -170,71 +189,78 @@ export function LineCard({
         <div className="empty">No data</div>
       ) : (
         <>
-          <ResponsiveContainer width="100%" height={210}>
-            <LineChart data={rows} margin={{ top: 8, right: 16, bottom: 4, left: 0 }}>
-              <CartesianGrid stroke="var(--grid)" vertical={false} />
-              <XAxis
-                dataKey={xKey}
-                type={categorical ? "category" : "number"}
-                domain={categorical ? undefined : ["dataMin", "dataMax"]}
-                tick={{ fill: "var(--muted)", fontSize: "0.857rem" }}
-                stroke="var(--axis)"
-                tickLine={false}
-                tickFormatter={categorical ? undefined : (v) => fmt(v, 0)}
-              />
-              {/* allowDataOverflow keeps 0 at the bottom even when an error bar reaches below it. */}
-              <YAxis
-                tick={{ fill: "var(--muted)", fontSize: "0.857rem" }}
-                stroke="var(--axis)"
-                tickLine={false}
-                axisLine={false}
-                width={56}
-                domain={[0, "auto"]}
-                allowDataOverflow
-                tickFormatter={tickText}
-              />
-              {/* Values of the hovered point: a see-through panel over the plot (see HoverPanel). */}
-              <Tooltip
-                content={
-                  <HoverPanel
-                    series={visible}
-                    colorOf={colorOf}
-                    xLabel={xLabel}
-                    unit={unit}
-                    decimals={decimals}
-                    better={better}
-                  />
-                }
-                cursor={{ stroke: "var(--axis)" }}
-                isAnimationActive={false}
-                wrapperStyle={{ zIndex: 5, outline: "none" }}
-                // Always below the pointer: may hang out under the chart instead of jumping above it.
-                allowEscapeViewBox={{ x: false, y: true }}
-              />
-              {visible.map((s) => {
-                const color = SERIES_COLORS[series.indexOf(s) % SERIES_COLORS.length];
-                return (
-                  <Line
-                    key={s.key}
-                    dataKey={s.key}
-                    name={s.label}
-                    stroke={color}
-                    strokeWidth={2}
-                    connectNulls
-                    strokeDasharray={s.dashed ? "6 4" : undefined}
-                    dot={categorical ? { r: 4, fill: color, stroke: "var(--surface)", strokeWidth: 2 } : false}
-                    activeDot={{ r: 5 }}
-                    isAnimationActive={false}
-                  >
-                    {/* Variation between repeated runs (± standard deviation), when the data has it. */}
-                    {data.some((row) => (row[s.key + "_std"] ?? 0) > 0) && (
-                      <ErrorBar dataKey={s.key + "_std"} stroke={color} strokeWidth={1.5} width={6} />
-                    )}
-                  </Line>
-                );
-              })}
-            </LineChart>
-          </ResponsiveContainer>
+          <div ref={box.ref} className="chart-box">
+            {box.width > 0 && (
+              <LineChart
+                width={box.width}
+                height={CHART_HEIGHT}
+                data={rows}
+                margin={{ top: 8, right: 16, bottom: 4, left: 0 }}
+              >
+                <CartesianGrid stroke="var(--grid)" vertical={false} />
+                <XAxis
+                  dataKey={xKey}
+                  type={categorical ? "category" : "number"}
+                  domain={categorical ? undefined : ["dataMin", "dataMax"]}
+                  tick={{ fill: "var(--muted)", fontSize: "0.857rem" }}
+                  stroke="var(--axis)"
+                  tickLine={false}
+                  tickFormatter={categorical ? undefined : (v) => fmt(v, 0)}
+                />
+                {/* allowDataOverflow keeps 0 at the bottom even when an error bar reaches below it. */}
+                <YAxis
+                  tick={{ fill: "var(--muted)", fontSize: "0.857rem" }}
+                  stroke="var(--axis)"
+                  tickLine={false}
+                  axisLine={false}
+                  width={56}
+                  domain={[0, "auto"]}
+                  allowDataOverflow
+                  tickFormatter={tickText}
+                />
+                {/* Values of the hovered point: a see-through panel over the plot (see HoverPanel). */}
+                <Tooltip
+                  content={
+                    <HoverPanel
+                      series={visible}
+                      colorOf={colorOf}
+                      xLabel={xLabel}
+                      unit={unit}
+                      decimals={decimals}
+                      better={better}
+                    />
+                  }
+                  cursor={{ stroke: "var(--axis)" }}
+                  isAnimationActive={false}
+                  wrapperStyle={{ zIndex: 5, outline: "none" }}
+                  // Always below the pointer: may hang out under the chart instead of jumping above it.
+                  allowEscapeViewBox={{ x: false, y: true }}
+                />
+                {visible.map((s) => {
+                  const color = SERIES_COLORS[series.indexOf(s) % SERIES_COLORS.length];
+                  return (
+                    <Line
+                      key={s.key}
+                      dataKey={s.key}
+                      name={s.label}
+                      stroke={color}
+                      strokeWidth={2}
+                      connectNulls
+                      strokeDasharray={s.dashed ? "6 4" : undefined}
+                      dot={categorical ? { r: 4, fill: color, stroke: "var(--surface)", strokeWidth: 2 } : false}
+                      activeDot={{ r: 5 }}
+                      isAnimationActive={false}
+                    >
+                      {/* Variation between repeated runs (± standard deviation), when the data has it. */}
+                      {data.some((row) => (row[s.key + "_std"] ?? 0) > 0) && (
+                        <ErrorBar dataKey={s.key + "_std"} stroke={color} strokeWidth={1.5} width={6} />
+                      )}
+                    </Line>
+                  );
+                })}
+              </LineChart>
+            )}
+          </div>
           {/* Legend under the plot, not inside it: the plot keeps its height however many series
             there are (the card grows instead), and nothing in it changes on hover. */}
           {visible.length > 1 && (

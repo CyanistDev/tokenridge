@@ -442,12 +442,22 @@ export type Agent = {
   last_address: string;
   versions: { guidellm?: string; aiperf?: string; agent?: string };
   versions_differ: boolean;
+  /** This app's version, and whether the agent reports a different one (an unknown agent version is not flagged). */
+  app_version: string;
+  agent_version_differs: boolean;
   created_by: string;
   created_at: string;
 };
 
 /** GET /agents/names: what every signed-in user sees, for the agent pickers. */
-export type AgentName = { id: number; name: string; status: AgentStatus };
+export type AgentName = {
+  id: number;
+  name: string;
+  status: AgentStatus;
+  agent_version: string | null;
+  app_version: string;
+  agent_version_differs: boolean;
+};
 
 /** Settings -> Kubeconfigs (admin): never the content, only what it points at. */
 export type Kubeconfig = {

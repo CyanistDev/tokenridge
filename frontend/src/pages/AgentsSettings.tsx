@@ -6,6 +6,7 @@ import { fmtDate } from "../format";
 import { AGENT_STATUS_LABEL, AGENT_TEXT } from "../texts";
 import { Agent } from "../types";
 import {
+  AgentVersionWarning,
   CharCount,
   Column,
   CommandText,
@@ -219,6 +220,25 @@ export function AgentsTab() {
       label: "Connects from",
       value: (a) => a.last_address,
       render: (a) => <span className="mono">{a.last_address || "—"}</span>,
+    },
+    {
+      key: "agent_version",
+      label: (
+        <>
+          Agent version <Info text={AGENT_TEXT.agentVersion} />
+        </>
+      ),
+      value: (a) => a.versions.agent ?? "",
+      wrap: true,
+      render: (a) =>
+        a.agent_version_differs ? (
+          <div className="stack-tight">
+            <span className="warn-text">{a.versions.agent}</span>
+            <AgentVersionWarning appVersion={a.app_version} agentVersion={a.versions.agent ?? null} />
+          </div>
+        ) : (
+          a.versions.agent || "—"
+        ),
     },
     {
       key: "versions",

@@ -2,15 +2,21 @@
 import { useCallback, useEffect, useId, useState } from "react";
 import { keepPreviousData, useMutation, useQuery } from "@tanstack/react-query";
 
+/** How long a shared list counts as fresh: a window opened right after its page uses the page's copy. */
+const SHARED_FRESH_MS = 10_000;
+
 /** Load data, with reload() and optional polling. */
-export function useLoad<T>(loader: () => Promise<T>, deps: unknown[], pollMs = 0) {
+export function useLoad<T>(loader: () => Promise<T>, deps: unknown[], pollMs = 0, share?: string) {
   // Built on TanStack Query: the data of this component, kept under a key made
   // from its own id and `deps`. pollMs > 0 = read again every pollMs; the last data stays shown
   // while new data loads; no automatic retries (an error shows at once, as before); the page also
   // reads again when the browser tab gets the focus back.
+  // share: a name for a list several parts of a page load (e.g. "endpoints"): they then share one copy,
+  // read once and kept for SHARED_FRESH_MS; reload() in any of them reads it again for all.
   const id = useId();
   const query = useQuery({
-    queryKey: ["load", id, ...deps],
+    queryKey: share ? ["shared", share, ...deps] : ["load", id, ...deps],
+    staleTime: share ? SHARED_FRESH_MS : 0,
     queryFn: loader,
     refetchInterval: pollMs || false,
     placeholderData: keepPreviousData,

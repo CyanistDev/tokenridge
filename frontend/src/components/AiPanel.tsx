@@ -537,7 +537,7 @@ function EndpointPicker({
 export function AiPanel({ user }: { user: User }) {
   const ai = useAi();
   const navigate = useNavigate();
-  const endpoints = useLoad(() => api<Endpoint[]>("/endpoints"), []);
+  const endpoints = useLoad(() => api<Endpoint[]>("/endpoints"), [], 0, "endpoints");
   // Read again only when endpoints change (no polling): the panel stays open while pages change.
   useEffect(() => {
     window.addEventListener(ENDPOINTS_CHANGED, endpoints.reload);

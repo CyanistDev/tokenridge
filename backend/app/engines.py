@@ -211,7 +211,7 @@ def cache_stage_config(config: dict, count: int) -> dict:
 #
 # A run draws one random seed when it starts (kept in memory, never saved). The tags and the
 # prompt order of every stage are made from that seed, the repetition and the level:
-# - tags: one list per repetition, or per level and repetition when "Each level and repetition
+# - tags: one list per repetition, or per level and repetition when "Each level
 #   has different tags" is on (so the levels of a repetition share their tags when it is off);
 # - order ("Randomized prompt order"): a new order for every level of every repetition.
 # Show command's Download uses the same functions with a seed made from the suite settings, so

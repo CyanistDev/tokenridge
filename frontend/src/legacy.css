@@ -499,6 +499,10 @@ textarea {
   overflow-wrap: anywhere;
 }
 
+/* The box a line chart fills (LineCard): its height, the width comes from the card. */
+.chart-box {
+  height: 210px;
+}
 .chart-title {
   font-weight: 600;
 }
@@ -1160,6 +1164,12 @@ table.resized td {
 .check.is-off {
   opacity: 0.5;
 }
+.check .check-locked {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  opacity: 0.5;
+} /* a ticked switch that can't be changed; the ⓘ next to it is not greyed */
 .field.is-off .field-label,
 .field.is-off select {
   opacity: 0.5;
@@ -1402,6 +1412,7 @@ th.min-num {
   line-height: 1;
   border-width: 0;
 }
+.warn-text,
 .hint.warn-text,
 .field .hint.warn-text {
   color: var(--warning-ink);
@@ -1865,6 +1876,13 @@ th.min-num {
   font-weight: 600;
 }
 /* Files dragged over the window (not over a prompt): the prompt list gets a dashed edge. */
+/* "Prompts 101–5,000 are not shown": between the first prompts and the ones added in this window. */
+.hidden-prompts {
+  padding: 10px 12px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+  align-items: center;
+}
 .window-drop-over .set-prompts {
   outline-color: var(--accent);
 }

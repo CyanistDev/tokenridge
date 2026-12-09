@@ -188,6 +188,43 @@ const PromptCard = memo(function PromptCard({
 
 const NO_PICTURES: number[] = [];
 
+/** A big set opens with its first prompts only (5,000 boxes took 1.6 s); the rest come with Show more. */
+const PROMPTS_FIRST_SHOWN = 100;
+const PROMPTS_MORE = 500;
+
+/** Which prompt boxes are drawn: the first `shown`, and every prompt added in this window (from tailStart on),
+ *  so a new or uploaded prompt is always visible. The hidden ones are still saved. */
+const isDrawn = (index: number, shown: number, tailStart: number) => index < shown || index >= tailStart;
+
+function HiddenPrompts({
+  from,
+  to,
+  onMore,
+  onAll,
+}: {
+  from: number;
+  to: number;
+  onMore: () => void;
+  onAll: () => void;
+}) {
+  const count = to - from;
+  return (
+    <div className="hidden-prompts row gap-8 flex-wrap">
+      <span className="muted">
+        Prompts {fmt(from + 1, 0)}–{fmt(to, 0)} are not shown, to keep this window quick. They are kept and saved.
+      </span>
+      {count > PROMPTS_MORE && (
+        <Button variant="outline" size="sm" type="button" onClick={onMore}>
+          Show {fmt(PROMPTS_MORE, 0)} more
+        </Button>
+      )}
+      <Button variant="outline" size="sm" type="button" onClick={onAll}>
+        Show all {fmt(count, 0)}
+      </Button>
+    </div>
+  );
+}
+
 function PromptSetForm({
   promptSet,
   onClose,
@@ -208,6 +245,8 @@ function PromptSetForm({
   const [importing, setImporting] = useState(false);
   const [dropOver, setDropOver] = useState(false); // files dragged over the window (not over a prompt)
   const [loaded, setLoaded] = useState(!promptSet); // an existing set's prompts come from the server
+  const [shown, setShown] = useState(PROMPTS_FIRST_SHOWN); // the first prompts drawn (see isDrawn)
+  const [tailStart, setTailStart] = useState(promptSet ? 0 : 1); // where the prompts added in this window start
   const [problem, setProblem] = useState(""); // loading the set, or a file that cannot be added
   const action = useAction();
   const file = useRef<HTMLInputElement>(null);
@@ -223,6 +262,7 @@ function PromptSetForm({
         const ids = texts.map((_, i) => full.prompt_images?.[i] ?? []);
         setPrompts(texts);
         setPictures(ids);
+        setTailStart(texts.length);
         setLoaded(true);
         return ids.some((list) => list.length)
           ? api<Picture[]>("/pictures/info", "POST", { ids: [...new Set(ids.flat())] })
@@ -266,6 +306,7 @@ function PromptSetForm({
   const removePrompt = useCallback((index: number) => {
     setPrompts((current) => current.filter((_, i) => i !== index));
     setPictures((current) => current.filter((_, i) => i !== index));
+    setTailStart((start) => (index < start ? start - 1 : start)); // the added prompts move up one with the rest
   }, []);
   // addPictures reads the current pictures and upload state: the boxes call its latest version.
   const latestAddPictures = useRef(addPictures);
@@ -315,6 +356,7 @@ function PromptSetForm({
     const replace = prompts.length === 1 && !prompts[0].trim() && !pictures[0]?.length;
     setPrompts(replace ? texts : [...prompts, ...texts]);
     setPictures(replace ? pictureIds : [...pictures, ...pictureIds]);
+    if (replace) setTailStart(0);
   }
 
   // 2b. A drop anywhere in the window adds files like Upload files; it never lets the browser open the file
@@ -429,22 +471,34 @@ function PromptSetForm({
         <div className="set-prompts">
           {!loaded && <div className="muted">Loading…</div>}
           {loaded &&
-            prompts.map((prompt, index) => (
-              <PromptCard
-                key={index}
-                index={index}
-                text={prompt}
-                pictureIds={pictures[index] ?? NO_PICTURES}
-                pictureInfo={pictureInfo}
-                locked={locked}
-                removable={prompts.length > 1}
-                busy={uploadingTo === index}
-                onText={setText}
-                onRemove={removePrompt}
-                onAddPictures={addPicturesTo}
-                onRemovePicture={removePicture}
-              />
-            ))}
+            prompts.map((prompt, index) =>
+              !isDrawn(index, shown, tailStart) ? (
+                index === shown && (
+                  <HiddenPrompts
+                    key="hidden"
+                    from={shown}
+                    to={tailStart}
+                    onMore={() => setShown(shown + PROMPTS_MORE)}
+                    onAll={() => setShown(prompts.length)}
+                  />
+                )
+              ) : (
+                <PromptCard
+                  key={index}
+                  index={index}
+                  text={prompt}
+                  pictureIds={pictures[index] ?? NO_PICTURES}
+                  pictureInfo={pictureInfo}
+                  locked={locked}
+                  removable={prompts.length > 1}
+                  busy={uploadingTo === index}
+                  onText={setText}
+                  onRemove={removePrompt}
+                  onAddPictures={addPicturesTo}
+                  onRemovePicture={removePicture}
+                />
+              ),
+            )}
         </div>
         {!locked && loaded && (
           <div className="row gap-8 flex-wrap">
@@ -615,9 +669,25 @@ export function UsedBy({ suites }: { suites: { id: number; name: string }[] }) {
   );
 }
 
-export function PromptSetsTab({ user }: { user: User }) {
-  const { data, error, reload, setError } = useLoad(() => api<PromptSet[]>("/prompt-sets"), []);
+export function PromptSetsTab({
+  user,
+  openId = null,
+  onOpened,
+}: {
+  user: User;
+  /** A set to open as soon as the list is loaded (a link from the Test suites table); onOpened is called after. */
+  openId?: number | null;
+  onOpened?: () => void;
+}) {
+  const { data, error, reload, setError } = useLoad(() => api<PromptSet[]>("/prompt-sets"), [], 0, "prompt-sets");
   const [editing, setEditing] = useState<PromptSet | null | "new">(null);
+  useEffect(() => {
+    if (!openId || !data) return;
+    const wanted = data.find((s) => s.id === openId);
+    if (wanted) setEditing(wanted);
+    onOpened?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per link; onOpened is new on every render
+  }, [openId, data]);
   const dialog = useDialog();
   const canEdit = can(user, "tester");
   const [ticked, setTicked] = useState<Set<string | number>>(new Set()); // rows ticked for Delete selected

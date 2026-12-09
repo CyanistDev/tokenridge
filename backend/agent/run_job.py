@@ -213,7 +213,7 @@ async def run_stages(state: Job, job: dict, context, endpoint: httpx.AsyncClient
     # 2. Every stage.
     for index, (repetition, level) in enumerate(plan):
         # This stage's tags and prompt order, made from the run's seed (memory only): new tags every
-        # repetition, or every level and repetition when "Each level and repetition has different
+        # repetition, or every level and repetition when "Each level has different
         # tags" is on; a new order every stage when "Randomized prompt order" is on.
         # KV cache filling: new tags for every count, the same for its repetitions.
         context.set_stage(repetition, level)

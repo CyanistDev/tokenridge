@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useState } from "react";
-import { useLocation, useSearchParams } from "react-router";
+import { Link, useLocation, useSearchParams } from "react-router";
 import { api, can, downloadFile } from "../api";
 import { NAME_MAX, TEXT_MAX, ENGINE_LABELS, PROMPT_MAX } from "../constants";
 import { approxTokens, isCacheTest, levelsOf, loadTypeLabel, fmt, fmtDate, newestFirst, promptCount } from "../format";
@@ -179,8 +179,8 @@ export function UniquePromptsHelp() {
       </span>
       <ul className="tip-list">
         <li>
-          <b>Each level and repetition has different tags on:</b> every level of every repetition gets new random tags,
-          so no stage can hit the cache with another stage's prompts.
+          <b>Each level has different tags on:</b> every level of every repetition gets new random tags, so no stage can
+          hit the cache with another stage's prompts.
         </li>
         <li>
           <b>Off:</b> every repetition gets new tags, but the levels of one repetition send the same tagged prompts
@@ -219,10 +219,10 @@ export function UniquePromptsSwitch({
       {/* Sub-option, one step in; greyed out while the main switch is off. */}
       <label className={"check sub-option" + (checked ? "" : " is-off")}>
         <input type="checkbox" checked={perLevel} disabled={!checked} onChange={(e) => onPerLevel(e.target.checked)} />
-        Each level and repetition has different tags
+        Each level has different tags
         <Info
           text={
-            "On: every level of every repetition gets new random tags, so no stage can hit the cache with the prompts of another.\nOff: every repetition gets new tags, but its levels send the same tagged prompts."
+            "On: every level gets new random tags, so no stage can hit the cache with the prompts of another.\nOff: the levels of one repetition send the same tagged prompts. Every repetition always gets new tags."
           }
         />
       </label>
@@ -431,9 +431,12 @@ function CacheFillingOptions({
     <>
       {/* Tags are what makes the copies unique, so they are always on and shown as fixed values. */}
       <div className="full stack-tight">
-        <label className="check is-off">
-          <input type="checkbox" checked disabled />
-          Avoid prefix-cache hits (unique tag per request)
+        {/* Only the switch and its name are greyed out (ticked, can't be changed); the ⓘ stays easy to see. */}
+        <label className="check">
+          <span className="check-locked">
+            <input type="checkbox" checked disabled />
+            Avoid prefix-cache hits (unique tag per request)
+          </span>
           <Info
             text={
               "Always on for KV cache filling:\nWhy: the copies of a prompt only count as different prompts when each has its own tag.\nSystem prompt: stays in front of the tag and can still be cached."
@@ -600,7 +603,7 @@ export function ServerMetricsPicker({
   cacheTest?: boolean;
 }) {
   const catalog = useLoad(() => api<ServerMetricInfo[]>("/server-metrics"), []);
-  const endpoints = useLoad(() => api<Endpoint[]>("/endpoints"), []);
+  const endpoints = useLoad(() => api<Endpoint[]>("/endpoints"), [], 0, "endpoints");
   const [endpointId, setEndpointId] = useState("");
   const [metricsAgent, setMetricsAgent] = useState<number | null>(null); // the agent reads the /metrics page
   const [found, setFound] = useState<{ name: string; kind: string }[]>([]);
@@ -802,7 +805,7 @@ export function describeLoad(c: SuiteConfig): string {
 
 /** Window with the exact engine command and files for the suite settings in the form. */
 function CommandWindow({ config, onClose }: { config: () => SuiteConfig | string; onClose: () => void }) {
-  const endpoints = useLoad(() => api<Endpoint[]>("/endpoints"), []);
+  const endpoints = useLoad(() => api<Endpoint[]>("/endpoints"), [], 0, "endpoints");
   const built = config();
   const levels = typeof built === "string" ? [] : levelsOf(built);
   const cacheTest = typeof built !== "string" && isCacheTest(built);
@@ -1064,7 +1067,7 @@ function SuiteForm({
     ? { ...plain, ...cacheStart(plain, defaults?.kv_cache), load_type: "kv_cache" }
     : plain;
   const engines = useLoad(() => api<EngineInfo[]>("/engines"), []);
-  const promptSets = useLoad(() => api<PromptSet[]>("/prompt-sets"), []);
+  const promptSets = useLoad(() => api<PromptSet[]>("/prompt-sets"), [], 0, "prompt-sets");
   const systemPrompts = useLoad(() => api<SystemPrompt[]>("/system-prompts"), []);
   const locked = !!suite?.locked;
   const [name, setName] = useState(draft?.name ?? suite?.name ?? "");
@@ -2037,6 +2040,9 @@ export function SuitesPage({ user }: { user: User }) {
   const { data, error, reload, setError } = useLoad(() => api<Suite[]>("/suites?brief=true"), []);
   const dialog = useDialog();
   const [editing, setEditing] = useState<Suite | null | "new">(null);
+  // Prompt set names for the hover text of the Prompt sets column.
+  const promptSetList = useLoad(() => api<PromptSet[]>("/prompt-sets"), [], 0, "prompt-sets");
+  const promptSetNames = new Map((promptSetList.data ?? []).map((p) => [p.id, p.name]));
   // Starting values for a new suite, from Settings -> Suite defaults.
   const [newDefaults, setNewDefaults] = useState<SuiteStartDefaults | undefined>(undefined);
   /** The suite window with the whole suite (the list has no prompt texts). */
@@ -2057,6 +2063,16 @@ export function SuitesPage({ user }: { user: User }) {
   const [ticked, setTicked] = useState<Set<string | number>>(new Set()); // rows ticked for Delete selected
   // A link /suites?suite=<id> (from Prompt sets -> Used by) shows the suites and opens that one.
   const [params, setParams] = useSearchParams();
+  // A link /suites?promptset=<id> (from the Prompt sets column) opens the Prompt sets tab on that set.
+  const [openPromptSet, setOpenPromptSet] = useState<number | null>(null);
+  useEffect(() => {
+    const wanted = Number(params.get("promptset"));
+    if (!wanted) return;
+    setParams({}, { replace: true });
+    setOpenPromptSet(wanted);
+    chooseTab("prompts");
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per link; the helpers are new on every render
+  }, [params]);
   useEffect(() => {
     const wanted = Number(params.get("suite"));
     const suite = data?.find((s) => s.id === wanted);
@@ -2133,19 +2149,21 @@ export function SuitesPage({ user }: { user: User }) {
         </>
       ),
     },
-    { key: "engine", label: "Engine", value: (s) => ENGINE_LABELS[s.config.engine] },
-    { key: "load_type", label: "Load type", value: (s) => loadTypeLabel(s.config) },
-    { key: "load", label: "Load", value: (s) => describeLoad(s.config), wrap: true },
+    { key: "engine", label: "Engine", pick: "shown", value: (s) => ENGINE_LABELS[s.config.engine] },
+    { key: "load_type", label: "Load type", pick: "shown", value: (s) => loadTypeLabel(s.config) },
+    { key: "load", label: "Load", pick: "shown", value: (s) => describeLoad(s.config), wrap: true },
     // Numbers only: the levels, or the one concurrency of a KV cache filling suite.
     {
       key: "concurrency",
       label: "Concurrency",
+      pick: "shown",
       value: (s) =>
         isCacheTest(s.config) ? String(s.config.cache_concurrency ?? 1) : s.config.concurrency_levels.join(", "),
     },
     {
       key: "prompts",
       label: "Prompts",
+      pick: "shown",
       num: true,
       value: (s) => promptCount(s.config),
       filterText: (s) => `${promptCount(s.config)} ${s.config.prompt_source === "saved" ? "prompt sets" : "custom"}`,
@@ -2156,19 +2174,46 @@ export function SuitesPage({ user }: { user: User }) {
         </>
       ),
     },
+    // Hidden until the user turns it on in the Columns menu: the prompt sets the suite uses, by number.
+    {
+      key: "prompt_sets",
+      label: "Prompt sets",
+      pick: "hidden",
+      value: (s) => (s.config.prompt_source === "saved" ? (s.config.prompt_set_ids ?? []).join(", ") : ""),
+      filterText: (s) =>
+        s.config.prompt_source === "saved"
+          ? (s.config.prompt_set_ids ?? []).map((id) => `#${id} ${promptSetNames.get(id) ?? ""}`).join(" ")
+          : "",
+      render: (s) =>
+        s.config.prompt_source === "saved" && s.config.prompt_set_ids?.length ? (
+          <div className="used-by">
+            {s.config.prompt_set_ids.map((id) => (
+              <HoverTip key={id} text={promptSetNames.get(id) ?? `Prompt set #${id}`}>
+                <Link to={`/suites?promptset=${id}`} onClick={(e) => e.stopPropagation()}>
+                  #{id}
+                </Link>
+              </HoverTip>
+            ))}
+          </div>
+        ) : (
+          <span className="muted">–</span>
+        ),
+    },
     {
       key: "server",
       label: "Server metrics",
+      pick: "hidden",
       value: (s) =>
         s.config.vllm?.enabled === false
           ? "off"
           : `${s.config.vllm?.metrics.length ?? 0} · every ${s.config.vllm?.interval_s ?? 1}s`,
     },
-    { key: "created_by", label: "Created by", value: (s) => s.created_by || null },
+    { key: "created_by", label: "Created by", pick: "shown", value: (s) => s.created_by || null },
     // Built-in suites stay at the bottom (empty values sort last in both directions).
     {
       key: "created_at",
       label: "Date created",
+      pick: "shown",
       value: (s) => (s.locked ? "" : s.created_at),
       filterText: (s) => fmtDate(s.created_at),
       render: (s) => fmtDate(s.created_at),
@@ -2248,7 +2293,7 @@ export function SuitesPage({ user }: { user: User }) {
       />
       {dialog.node}
       {tab === "prompts" ? (
-        <PromptSetsTab user={user} />
+        <PromptSetsTab user={user} openId={openPromptSet} onOpened={() => setOpenPromptSet(null)} />
       ) : tab === "system-prompts" ? (
         <SystemPromptsTab user={user} />
       ) : (
