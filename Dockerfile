@@ -8,14 +8,14 @@
 # Fixed versions of the third-party benchmark engines, so every build gives the same tools. To update,
 # change the numbers here (or pass --build-arg) and rebuild. "latest" = the newest release.
 # The app image has no engines; it shows these numbers (Show command, Settings).
-ARG GUIDELLM_VERSION=0.8.1
-ARG AIPERF_VERSION=0.14.0
+ARG GUIDELLM_VERSION=0.9.0
+ARG AIPERF_VERSION=0.15.0
 # kubectl and helm for the agent's kubectl / helm tasks (static binaries, checksums checked).
-ARG KUBECTL_VERSION=v1.37.3
-ARG HELM_VERSION=v4.3.2
+ARG KUBECTL_VERSION=v1.37.4
+ARG HELM_VERSION=v4.3.3
 # Base images at exact versions, so a rebuild never picks up a new base by itself. To update, change
 # these, rebuild, and scan both images with Trivy.
-ARG NODE_IMAGE=node:22.23.5-alpine3.25
+ARG NODE_IMAGE=node:22.24.0-alpine3.25
 ARG PYTHON_IMAGE=python:3.12.16-slim-trixie
 
 # ---- Stage 1: build the web UI ----
@@ -46,13 +46,6 @@ COPY backend/requirements-agent.txt .
 RUN spec() { if [ "$2" = "latest" ]; then echo "$1"; else echo "$1==$2"; fi; } \
     && PYTHONPATH=/install/lib/python3.12/site-packages pip install --no-cache-dir --prefix=/install \
        -r requirements-agent.txt "$(spec guidellm "$GUIDELLM_VERSION")" "$(spec aiperf "$AIPERF_VERSION")"
-# GuideLLM 0.8.1 can finish its requests and never exit. Its own fixes are merged but not released (see
-# the patch). Other versions are left alone; a patch that does not fit exactly stops the build.
-COPY backend/patches/guidellm-0.8.1-shutdown.patch /tmp/
-RUN if [ -d /install/lib/python3.12/site-packages/guidellm-0.8.1.dist-info ]; then \
-        apt-get update && apt-get install -y --no-install-recommends patch && rm -rf /var/lib/apt/lists/* \
-        && cd /install/lib/python3.12/site-packages && patch -p1 --fuzz=0 < /tmp/guidellm-0.8.1-shutdown.patch; \
-    fi
 # AIPerf's "builtin" tokenizer is tiktoken's o200k_base, which tiktoken downloads from
 # openaipublic.blob.core.windows.net on first use. Fetched here (tiktoken checks its hash), so runs never
 # need the internet; the agent image points TIKTOKEN_CACHE_DIR at it.

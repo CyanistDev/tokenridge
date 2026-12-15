@@ -963,6 +963,10 @@ async def run_tool(
 
 def finish_metrics(metrics: dict, rows: list[dict]) -> dict:
     """Parts that are the same for every engine."""
+    # Token totals are whole numbers: GuideLLM 0.9.0 sums them as floats (365.99999999999994).
+    for key in ("prompt_tokens", "completion_tokens"):
+        if metrics.get(key) is not None:
+            metrics[key] = round(metrics[key])
     metrics["error_rate"] = metrics["errors"] / metrics["requests"] if metrics["requests"] else 0.0
     # Token speeds from the stage's own tokens and time, the same way for every engine: AIPerf's
     # own figure was several times too high on very short stages (vLLM agreed with this one).
