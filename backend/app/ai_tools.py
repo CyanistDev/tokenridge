@@ -220,7 +220,7 @@ def config_brief(config: dict) -> dict:
     config = dict(config or {})
     prompts = config.pop("prompts", None) or []
     config["prompts"] = {
-        "count": len(prompts),
+        "count": config.pop("prompt_count", len(prompts)),  # a suite of prompt sets comes with the count only
         "characters_all_prompts_together": sum(len(p) for p in prompts),
         "examples": [short(p, 200) for p in prompts[:3]],
     }
@@ -268,7 +268,7 @@ def suite_key_lines(config: dict) -> list[str]:
         levels = ", ".join(str(n) for n in config.get("concurrency_levels") or [])
         mode = LOAD_MODE_TEXT.get(config.get("load_mode") or "prompts", "")
         load = f"concurrency {levels} ({mode} per level)"
-    prompts = len(config.get("prompts") or [])
+    prompts = config.get("prompt_count") or len(config.get("prompts") or [])
     prompt_text = f"{prompts} prompt" + ("s" if prompts != 1 else "") if prompts else "saved prompt sets"
     metrics = "on" if (config.get("vllm") or {}).get("enabled") else "off"
     return [
@@ -532,8 +532,16 @@ async def choice_options(app: AppClient, source: str, ids: list, recommended) ->
     return items[:CHOICES_MAX]
 
 
+async def one_suite(app: AppClient, suite_id) -> dict:
+    """One suite as its window gets it: a suite of prompt sets with its prompts counted, not copied."""
+    response = await app.call("GET", f"/suites/{int(suite_id or 0)}")
+    if response.status_code >= 400:
+        raise ToolError(f"No suite with id {suite_id}. Next: list_items kind suites for the real ids.")
+    return response.json()
+
+
 async def list_suites(app: AppClient, args: dict) -> Any:
-    suites = await app.get("/suites")
+    suites = await app.get("/suites?brief=true")
     text = (args.get("search") or "").lower()
     if text:
         suites = [s for s in suites if text in f"{s['name']} {s['description']}".lower()]
@@ -553,7 +561,7 @@ async def list_suites(app: AppClient, args: dict) -> Any:
                 "load_mode": c.get("load_mode"),
                 "repetitions": c.get("repetitions"),
                 "max_tokens": c.get("max_tokens"),
-                "prompts": len(c.get("prompts") or []),
+                "prompts": c.get("prompt_count", 0),
                 "server_metrics": bool((c.get("vllm") or {}).get("enabled")),
             }
         )
@@ -561,10 +569,7 @@ async def list_suites(app: AppClient, args: dict) -> Any:
 
 
 async def get_suite(app: AppClient, args: dict) -> Any:
-    suites = await app.get("/suites")
-    suite = next((s for s in suites if s["id"] == int(args["suite_id"])), None)
-    if not suite:
-        raise ToolError(f"No suite with id {args['suite_id']}. Next: list_items kind suites for the real ids.")
+    suite = await one_suite(app, args["suite_id"])
     return {**{k: suite[k] for k in ("id", "name", "description", "locked")}, "config": config_brief(suite["config"])}
 
 
@@ -727,13 +732,7 @@ def body_facts(body: Any, group_names: dict[int, str] | None = None) -> list[str
 async def suite_base(app: AppClient, args: dict) -> dict:
     """The config a new suite starts from: another suite's, or the Suite defaults."""
     if args.get("based_on_suite_id"):
-        suites = await app.get("/suites")
-        base = next((s for s in suites if s["id"] == int(args["based_on_suite_id"])), None)
-        if not base:
-            raise ToolError(
-                f"No suite with id {args['based_on_suite_id']}. Next: list_items kind suites for the real ids."
-            )
-        return dict(base["config"])
+        return dict((await one_suite(app, args["based_on_suite_id"]))["config"])
     defaults = dict(await app.get("/settings/suite-defaults"))
     kv_cache = defaults.pop("kv_cache", None) or {}
     # The load type asked for, else the one new suites start with (Settings -> Suite defaults).
@@ -865,10 +864,7 @@ def choose_agent(agent_list: list[dict], agent_id) -> dict:
 
 
 async def propose_run(app: AppClient, args: dict) -> Proposal:
-    suites = await app.get("/suites")
-    suite = next((s for s in suites if s["id"] == int(args.get("suite_id") or 0)), None)
-    if not suite:
-        raise ToolError(f"No suite with id {args.get('suite_id')}. Next: list_items kind suites.")
+    suite = await one_suite(app, args.get("suite_id"))
     endpoints = {e["id"]: e for e in await app.get("/endpoints")}
     entries = []
     for line in args.get("endpoints") or []:

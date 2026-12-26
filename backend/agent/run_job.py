@@ -112,7 +112,7 @@ async def run(job: dict, client: AppClient, endpoint_transport: httpx.AsyncBaseT
     plan = engines.stage_plan(config)
     state.live["stages"] = len(plan)
     reporter = asyncio.create_task(state.report_progress())
-    work_dir = Path(tempfile.mkdtemp(prefix="run-"))
+    work_dir = Path(tempfile.mkdtemp(prefix="run-", dir=engines.work_folder()))
     result = {"status": "completed", "error": "", "engine_version": engines.engine_version(engine)}
     try:
         context = engines.StageContext(

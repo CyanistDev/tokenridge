@@ -570,7 +570,7 @@ async def run_tool(app: AppClient, chat_id: int, call: dict, role: str) -> tuple
     elif not tool:
         error = f"Error: there is no tool '{name}'"
     if error:
-        save_message(chat_id, "tool", error, {**data, "state": "error"})
+        await asyncio.to_thread(save_message, chat_id, "tool", error, {**data, "state": "error"})
         return [{"type": "tool", "id": call["id"], "name": name, "state": "error", "summary": error}], False
 
     if tool.kind == "read":
@@ -583,7 +583,7 @@ async def run_tool(app: AppClient, chat_id: int, call: dict, role: str) -> tuple
                 f"Error: missing or wrong argument ({exc}). Next: call it again with the arguments it lists.",
                 "error",
             )
-        save_message(chat_id, "tool", content, data)
+        await asyncio.to_thread(save_message, chat_id, "tool", content, data)
         return [
             {"type": "tool", "id": call["id"], "name": name, "state": data["state"], "summary": content[:300]}
         ], False
@@ -593,13 +593,15 @@ async def run_tool(app: AppClient, chat_id: int, call: dict, role: str) -> tuple
             proposal = await tool.run(app, args)
         except ToolError as exc:
             content = f"Error: {exc}"
-            save_message(chat_id, "tool", content, {**data, "state": "error"})
+            await asyncio.to_thread(save_message, chat_id, "tool", content, {**data, "state": "error"})
             return [{"type": "tool", "id": call["id"], "name": name, "state": "error", "summary": content}], False
         except (KeyError, ValueError, TypeError) as exc:
             content = f"Error: missing or wrong argument ({exc})"
-            save_message(chat_id, "tool", content, {**data, "state": "error"})
+            await asyncio.to_thread(save_message, chat_id, "tool", content, {**data, "state": "error"})
             return [{"type": "tool", "id": call["id"], "name": name, "state": "error", "summary": content}], False
-        save_message(chat_id, "tool", "", {**data, "state": "pending", "proposal": proposal.as_dict()})
+        await asyncio.to_thread(
+            save_message, chat_id, "tool", "", {**data, "state": "pending", "proposal": proposal.as_dict()}
+        )
         return [{"type": "card"}], True
 
     # ui tools
@@ -614,37 +616,43 @@ async def run_tool(app: AppClient, chat_id: int, call: dict, role: str) -> tuple
                 "Error: give a question and options (each with a label), or options_from "
                 f"({', '.join(CHOICE_LISTS)}). Next: call ask_user again with one of them."
             )
-            save_message(chat_id, "tool", content, {**data, "state": "error"})
+            await asyncio.to_thread(save_message, chat_id, "tool", content, {**data, "state": "error"})
             return [{"type": "tool", "id": call["id"], "name": name, "state": "error", "summary": content}], False
         if any(EXAMPLE_NAME.search(str(o["label"])) for o in options):
             content = (
                 "Error: these options are from the example conversation and do not exist. "
                 "Next: ask_user with options_from (endpoints, suites, prompt_sets, agents)."
             )
-            save_message(chat_id, "tool", content, {**data, "state": "error"})
+            await asyncio.to_thread(save_message, chat_id, "tool", content, {**data, "state": "error"})
             return [{"type": "tool", "id": call["id"], "name": name, "state": "error", "summary": content}], False
         question = {"question": str(args["question"])[:500], "options": options, "multiple": bool(args.get("multiple"))}
-        save_message(chat_id, "tool", "", {**data, "state": "pending", "question": question})
+        await asyncio.to_thread(save_message, chat_id, "tool", "", {**data, "state": "pending", "question": question})
         return [{"type": "card"}], True
     if name == "open_page":
         path = str(args.get("path", ""))
         if not PAGES.match(path):
             content = "Error: not a page of the app. Pages: /runs, /runs/<id>, /compare?ids=1,2, /planned, /suites, /endpoints"
-            save_message(chat_id, "tool", content, {**data, "state": "error"})
+            await asyncio.to_thread(save_message, chat_id, "tool", content, {**data, "state": "error"})
             return [{"type": "tool", "id": call["id"], "name": name, "state": "error", "summary": content}], False
-        save_message(chat_id, "tool", f"Opened {path} for the user.", data)
+        await asyncio.to_thread(save_message, chat_id, "tool", f"Opened {path} for the user.", data)
         return [{"type": "navigate", "path": path}], False
     if name == "update_todo_list":
         steps = todo_steps(args)
         if not steps:
             content = "Error: give steps, each with a short text"
-            save_message(chat_id, "tool", content, {**data, "state": "error"})
+            await asyncio.to_thread(save_message, chat_id, "tool", content, {**data, "state": "error"})
             return [{"type": "tool", "id": call["id"], "name": name, "state": "error", "summary": content}], False
         done = sum(step["done"] for step in steps)
-        save_message(chat_id, "tool", f"To-do list saved: {done} of {len(steps)} steps done.", {**data, "todo": steps})
+        await asyncio.to_thread(
+            save_message,
+            chat_id,
+            "tool",
+            f"To-do list saved: {done} of {len(steps)} steps done.",
+            {**data, "todo": steps},
+        )
         return [{"type": "card"}], False
     # start_new_chat
-    save_message(chat_id, "tool", "A new chat was started.", data)
+    await asyncio.to_thread(save_message, chat_id, "tool", "A new chat was started.", data)
     return [{"type": "new_chat"}], True
 
 
@@ -769,6 +777,19 @@ def own_chat(db: Session, chat_id: int, user: User) -> AiChat:
     return chat
 
 
+def chat_target(chat_id: int, chosen: AiEndpointIn, user: User) -> Target:
+    """The model to ask in the user's own chat (in a worker thread: async routes call it)."""
+    with SessionLocal() as db:
+        own_chat(db, chat_id, user)
+        return resolve_target(db, chosen, user)
+
+
+def pending_proposal(chat_id: int, message_id: int, chosen: AiEndpointIn, user: User) -> tuple[AiMessage, Target]:
+    """The proposal card waiting in the user's chat, and the model to ask (in a worker thread)."""
+    with SessionLocal() as db:
+        return pending_tool(db, chat_id, message_id, user), resolve_target(db, chosen, user)
+
+
 def message_out(row: AiMessage) -> dict:
     """A message for the panel."""
     out = {"id": row.id, "role": row.role, "content": row.content, "created_at": iso(row.created_at)}
@@ -878,11 +899,10 @@ async def complete_once(target: Target, messages: list[dict]) -> str:
 
 
 @router.post("/chats/{chat_id}/follow-ups")
-async def follow_ups(chat_id: int, body: AiTurnIn, db: SessionDep, user: ReaderUser):
+async def follow_ups(chat_id: int, body: AiTurnIn, user: ReaderUser):
     """Short next requests for the last answer, kept on that message. None while the chat is answering,
     after a question or card, or while a benchmark runs on the same server (the call would change its results)."""
-    own_chat(db, chat_id, user)
-    target = resolve_target(db, body.endpoint, user)
+    target = await asyncio.to_thread(chat_target, chat_id, body.endpoint, user)
     rows = await asyncio.to_thread(load_rows, chat_id)
     answer = last_plain_answer(rows)
     if chat_id in ACTIVE or not answer:
@@ -931,12 +951,10 @@ async def confirm_proposal(
     message_id: int,
     body: ConfirmIn,
     request: Request,
-    db: SessionDep,
     user: ReaderUser,
 ):
     """Run a proposal as the user (the API checks their role), then let the model go on."""
-    row = pending_tool(db, chat_id, message_id, user)
-    target = resolve_target(db, body.endpoint, user)
+    row, target = await asyncio.to_thread(pending_proposal, chat_id, message_id, body.endpoint, user)
     with one_turn(chat_id):
         return await run_proposal(request, user, chat_id, row, body, target)
 

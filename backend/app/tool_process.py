@@ -56,6 +56,27 @@ def marked_pids(marker: str) -> list[int]:
     return found
 
 
+def session_pids(session_id: int) -> list[int]:
+    """Processes in this session: the program and everything it started that did not leave it."""
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):  # ended meanwhile
+            continue
+        if fields[0] != "Z" and int(fields[3]) == session_id:
+            found.append(int(entry.name))
+    return found
+
+
+def engine_pids(started: Started) -> list[int]:
+    """Every live process of the program. Its session finds those whose marker is gone (AIPerf renames its
+    processes, which overwrites their environment); the marker finds those that left the session (setsid)."""
+    return sorted(set(session_pids(started.process.pid)) | set(marked_pids(started.marker)))
+
+
 def _signal_group(pid: int, sig: int) -> None:
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(pid, sig)

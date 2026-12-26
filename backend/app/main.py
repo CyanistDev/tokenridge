@@ -248,8 +248,8 @@ def report_unreadable_secrets() -> list[str]:
     return names
 
 
-@asynccontextmanager
-async def lifespan(_: FastAPI):
+def prepare_database() -> None:
+    """Upgrades and built-in items, before the app answers: in a worker thread, like all database work."""
     upgrade_schema()
     engines.remove_leftover_prompt_files()  # tagged or shuffled prompt copies never stay on disk
     encrypt_plain_secrets()
@@ -273,6 +273,11 @@ async def lifespan(_: FastAPI):
         if not db.scalar(select(Suite.id).limit(1)):
             db.add(Suite(**EXAMPLE_SUITE))
             db.commit()
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    await asyncio.to_thread(prepare_database)
     await dispatcher.start()
     scheduler = asyncio.create_task(scheduler_loop())  # starts planned tests when their time comes
     yield

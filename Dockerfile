@@ -83,14 +83,17 @@ ENV APP_VERSION="$APP_VERSION" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     HOME=/home/agent \
-    TIKTOKEN_CACHE_DIR=/usr/local/share/tiktoken
+    TIKTOKEN_CACHE_DIR=/usr/local/share/tiktoken \
+    TOKENRIDGE_WORK_DIR=/work
 # Debian security updates of the base image, then a normal user. The engines keep small caches in the
-# home folder; runs use /tmp only. pip is not needed to run: removed (bash, cat and the usual tools stay).
+# home folder; runs write their prompt files to /work (a disk volume; /tmp when it is not writable).
+# pip is not needed to run: removed (bash, cat and the usual tools stay).
 # curl is for curl tasks; kubectl and helm come from the agent-tools stage.
 RUN apt-get update && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -r -g 999 agent && useradd -r -u 999 -g agent -m agent \
+    && mkdir /work && chown agent:agent /work \
     && python -m pip uninstall -y -q pip \
     && rm -rf /root/.cache
 WORKDIR /agent
@@ -119,7 +122,10 @@ ENV APP_VERSION="$APP_VERSION" \
     PYTHONDONTWRITEBYTECODE=1 \
     DATA_DIR=/data \
     CA_CERTS_DIR=/certs \
-    HOME=/home/app
+    HOME=/home/app \
+    MALLOC_ARENA_MAX=2
+# MALLOC_ARENA_MAX: without it every request thread gets its own memory pool that is never given back
+# (100 people at once: 0.85 GB left in use even with no data, 0.23 GB with it, same speed).
 # Run as a normal user, not root. /data holds the SQLite file. pip is not needed to run: removed.
 RUN apt-get update && apt-get upgrade -y --no-install-recommends && rm -rf /var/lib/apt/lists/* \
     && python -m pip uninstall -y -q pip && rm -rf /root/.cache \

@@ -22,7 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import secret_box, tls
-from .db import AppSetting, CaCert, Group, User, now
+from .db import AppSetting, CaCert, Group, SessionLocal, User, now
 
 log = logging.getLogger("tokenridge.sso")
 SETTINGS_KEY = "sso"
@@ -136,12 +136,12 @@ def remember_id_token(id_token: str | None) -> str | None:
     return sid
 
 
-async def provider_logout_url(settings: dict, db: Session, request, sid: str | None) -> str | None:
+async def provider_logout_url(settings: dict, client, request, sid: str | None) -> str | None:
     """Address of the provider's sign-out page (OIDC "end_session_endpoint"), or None when the
     provider has none or cannot be reached; then only the TokenRidge session ends."""
     id_token = _id_tokens.pop(sid, None) if sid else None
     try:
-        metadata = await get_client(settings, db).load_server_metadata()
+        metadata = await client.load_server_metadata()
     except Exception as exc:
         log.warning("SSO sign-out: could not read the provider's settings: %s", exc)
         return None
@@ -157,6 +157,20 @@ async def provider_logout_url(settings: dict, db: Session, request, sid: str | N
 # ------------------------------------------------------------------ OIDC client
 
 _clients: dict[tuple, object] = {}
+
+
+def ready_client() -> tuple[dict, object] | None:
+    """The settings and OIDC client when SSO sign-in is set up, else None. Opens its own database
+    session: the async SSO routes call it in a worker thread."""
+    with SessionLocal() as db:
+        settings = load_settings(db)
+        return (settings, get_client(settings, db)) if is_ready(settings) else None
+
+
+def sign_in_new_session(settings: dict, claims: dict) -> User:
+    """sign_in in its own database session (called in a worker thread)."""
+    with SessionLocal() as db:
+        return sign_in(db, settings, claims)
 
 
 def get_client(settings: dict, db: Session):

@@ -69,9 +69,12 @@ class Dispatcher:
     # ---------- start-up and the periodic check ----------
 
     async def start(self):
+        await asyncio.to_thread(self._resume_once)
+        self.task = asyncio.create_task(self._loop())
+
+    def _resume_once(self) -> None:
         with SessionLocal() as db:
             self.resume_after_restart(db)
-        self.task = asyncio.create_task(self._loop())
 
     def resume_after_restart(self, db: Session) -> None:
         """A run on an agent goes on: the agent keeps its job token (stored on the run) and reports
@@ -104,6 +107,7 @@ class Dispatcher:
         self._fail_silent_runs(db)
         self._fail_runs_without_agent(db)
         db.commit()
+        self._forget_ended_runs(db)
 
     # ---------- the next run of an agent ----------
 
@@ -316,6 +320,15 @@ class Dispatcher:
                 run.status, run.finished_at = "failed", now()
                 run.error = f"The agent stopped answering (nothing for {SILENT_SECONDS // 60} minutes)"
                 self.run_finished(db, run.id)
+
+    def _forget_ended_runs(self, db: Session) -> None:
+        """What an agent's call left for a run that ended meanwhile (its progress arrived after its finish)."""
+        kept = set(self.live) | set(self.last_seen) | self.cancelled
+        if not kept:
+            return
+        running = set(db.scalars(select(Run.id).where(Run.id.in_(kept), Run.status == "running")))
+        for run_id in kept - running:
+            self.forget(run_id)
 
     def _fail_runs_without_agent(self, db: Session) -> None:
         """Waiting runs without an agent (removed, or from before agents existed) fail."""

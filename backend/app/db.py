@@ -1,5 +1,6 @@
 """Database engine, session factory and table definitions."""
 
+import asyncio
 import logging
 import secrets
 from datetime import UTC, datetime
@@ -30,12 +31,33 @@ from . import secret_box
 from .config import DATABASE_URL
 
 IS_SQLITE = DATABASE_URL.startswith("sqlite")
+log = logging.getLogger("tokenridge.db")
+
 
 engine = create_engine(
     DATABASE_URL,
     connect_args={"check_same_thread": False} if IS_SQLITE else {},
     pool_pre_ping=True,
 )
+
+
+def on_event_loop() -> bool:
+    """True in the thread that runs the event loop (an async route or task), False in a worker thread."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+@event.listens_for(engine, "checkout")
+def _warn_on_event_loop(*_):
+    # Waiting for a connection on the event loop freezes the whole app when the pool is full: the
+    # connections are given back on that same loop (soak test, 2026-12-26). Async code uses the
+    # database through asyncio.to_thread; this names any place that does not.
+    if on_event_loop():
+        log.warning("database used on the event loop", stack_info=True)
+
 
 if IS_SQLITE:
 

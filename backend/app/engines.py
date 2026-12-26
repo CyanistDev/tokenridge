@@ -51,6 +51,9 @@ COPY_RETRIES = 100  # a copy that matches an earlier one gets up to this many mo
 # "Make each picture unique": the copies of one stage together may not be bigger than this (the agent's
 # /tmp can be in memory, as in the secure setup).
 UNIQUE_PICTURES_MAX_BYTES = 1024**3
+# The agent's disk folder for run and stage files (prompt files, picture copies, the engines' copies
+# of them). /tmp can be in memory, where those files count against the agent's memory limit.
+WORK_DIR_ENV = "TOKENRIDGE_WORK_DIR"
 # Runs made by older versions may have used the app's own generator, which was removed.
 RETIRED_LABELS = {"builtin": "Built-in (retired)"}
 
@@ -66,7 +69,7 @@ STAT_NAMES = ("mean", "min", "p50", "p90", "p95", "p99", "max")
 DURATION_MODE_ROWS = 20000
 # Tagged prompts in "fixed time" mode: enough rows for the suite's requests per stream per second
 # (tags_per_stream_second, default 2) at the highest level, at least TAGGED_DURATION_MIN_ROWS, at
-# most TAGGED_MAX_ROWS (and about 200 MB of text).
+# most TAGGED_MAX_ROWS (and about 200 MB of text, system prompt included).
 TAGGED_DURATION_MIN_ROWS = 1000  # owner, 2026-12-05 (was 5000): smaller files for slow models
 TAGGED_MAX_ROWS = 200_000
 TAGGED_MAX_CHARS = 200_000_000
@@ -245,7 +248,10 @@ def tagged_row_count(config: dict) -> int:
         return len(prompts)
     if config["load_mode"] == "requests":
         return requests_for_level(config, max(config["concurrency_levels"]))  # the biggest level
-    average = max(1, sum(len(p) for p in prompts) // len(prompts))
+    # Characters per line: the prompt and the system prompt every line repeats (left out of the cap
+    # until 2026-12-25: 1 GB files ran agents out of memory).
+    system = len(config["system_prompt"]) if sends_system_prompt(config) else 0
+    average = max(1, sum(len(p) for p in prompts) // len(prompts) + system)
     if config["load_mode"] == "per_stream":
         # Each prompt x concurrency: enough for the highest level; lower levels use the first rows.
         wanted = len(prompts) * max(config["concurrency_levels"])
@@ -550,13 +556,19 @@ def tagged_note(config: dict, shown_real: bool = False) -> str:
     )
 
 
+def work_folder() -> str:
+    """Where run and stage folders go: the agent's disk folder when there is a writable one, else
+    the temp folder (older compose files have no disk folder for the agent)."""
+    path = os.environ.get(WORK_DIR_ENV, "")
+    return path if path and os.access(path, os.W_OK) else tempfile.gettempdir()
+
+
 def remove_leftover_prompt_files() -> int:
     """At start-up: delete prompt copies an older version or a crash left behind (stage folders,
     GuideLLM's dataset cache in the home folder, AIPerf's temporary files). Returns how many."""
-    temp = Path(tempfile.gettempdir())
-    leftovers = [
-        p for pattern in ("run-*", "guidellm-*", "aiperf-*", "preview-*", "aiperf_mmap_*") for p in temp.glob(pattern)
-    ]
+    patterns = ("run-*", "guidellm-*", "aiperf-*", "preview-*", "aiperf_mmap_*")
+    folders = {Path(tempfile.gettempdir()), Path(work_folder())}
+    leftovers = [p for folder in folders for pattern in patterns for p in folder.glob(pattern)]
     leftovers.append(Path(os.environ.get("HOME", "/tmp")) / ".cache" / "huggingface" / "datasets")
     removed = 0
     for path in leftovers:
@@ -902,6 +914,126 @@ def cause_lines(log_path: Path, api_key: str) -> list[str]:
     return [line.removeprefix("RuntimeError: ") for line in dict.fromkeys(found)]
 
 
+# ---- out of memory
+# When the agent reaches its memory limit, the kernel stops its biggest process: for AIPerf its
+# dataset_manager, for GuideLLM one of its processes. The agent itself keeps running (no restart, no
+# "OOMKilled"), and the engine only says that a process died, or hangs (runs #38 and #39, 2026-12-24).
+# The kernel counts these kills for the container: cgroup v2 memory.events, v1 memory.oom_control.
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+NO_LIMIT_BYTES = 1 << 60  # cgroup v1 writes a huge number when there is no limit
+# AIPerf writes these lines when one of its processes is gone. Then it waits instead of ending (a
+# process it needs), or goes on without it (a worker: its requests in flight are lost, 2026-12-26).
+ENGINE_GAVE_UP_MARKS = (
+    "was reaped during the benchmark",
+    "died unexpectedly",
+    "dropping it and continuing the benchmark without it",
+)
+ENGINE_LOG_CHECK_S = 2.0
+
+
+def memory_kills() -> int | None:
+    """How many processes the kernel has stopped in this container for lack of memory (None = unknown)."""
+    for name in ("memory.events", "memory/memory.oom_control"):
+        with contextlib.suppress(OSError, ValueError):
+            for line in (CGROUP_ROOT / name).read_text().splitlines():
+                key, _, value = line.partition(" ")
+                if key == "oom_kill":
+                    return int(value)
+    return None
+
+
+def memory_limit_bytes() -> int | None:
+    """This container's memory limit (None = no limit, or unknown)."""
+    for name in ("memory.max", "memory/memory.limit_in_bytes"):
+        with contextlib.suppress(OSError, ValueError):
+            text = (CGROUP_ROOT / name).read_text().strip()
+            if text == "max":
+                return None
+            limit = int(text)
+            return None if limit >= NO_LIMIT_BYTES else limit
+    return None
+
+
+def memory_size_text(size: int) -> str:
+    gigabytes = size / 1024**3
+    return f"{gigabytes:.1f}".removesuffix(".0") + " GB"
+
+
+def out_of_memory_text(tool: str, limit: int | None) -> str:
+    limit_text = f" (its limit is {memory_size_text(limit)})" if limit else ""
+    workers = ", or fewer Max worker processes" if tool == "aiperf" else ""
+    return (
+        f"The agent ran out of memory{limit_text}, so the system stopped part of {ENGINE_LABELS.get(tool, tool)}. "
+        "Give the agent more memory, or make the test smaller: shorter prompts or system prompt, fewer prompts, "
+        f"shorter or fewer levels{workers}."
+    )
+
+
+# ---- engine watch: is it still sending requests?
+# Seen from outside, without trusting what the engine prints: while it works, its own processes hold a
+# connection out (to the model server). None for this long: it stopped working, however it got stuck, or
+# the model server cannot be reached (the engine then keeps trying without a connection).
+# Measured longest quiet stretches: 38 s at the start (AIPerf loading 200,000 prompts), 32 s at the end
+# (AIPerf working out 336,000 requests); this is about 8 times that.
+ENGINE_QUIET_S = 300
+ENGINE_WATCH_S = 5.0
+PROC_TCP_TABLES = ("/proc/net/tcp", "/proc/net/tcp6")
+ESTABLISHED = "01"
+
+
+def established_connections(tables: list[str]) -> list[tuple[str, str, str]]:
+    """(local address, remote address, socket inode) of each established TCP connection."""
+    found = []
+    for text in tables:
+        for line in text.splitlines()[1:]:
+            fields = line.split()
+            if len(fields) > 9 and fields[3] == ESTABLISHED:
+                found.append((fields[1], fields[2], fields[9]))
+    return found
+
+
+def outside_connections(connections: list[tuple[str, str, str]], inodes: set[str]) -> int:
+    """The engine's connections whose other end is not one of its own processes."""
+    ours = [c for c in connections if c[2] in inodes]
+    own_ends = {local for local, _, _ in ours}
+    return sum(1 for _, remote, _ in ours if remote not in own_ends)
+
+
+def socket_inodes(pids: list[int]) -> set[str]:
+    inodes = set()
+    for pid in pids:
+        with contextlib.suppress(OSError):  # ended meanwhile
+            for fd in Path(f"/proc/{pid}/fd").iterdir():
+                with contextlib.suppress(OSError):
+                    target = os.readlink(fd)
+                    if target.startswith("socket:["):
+                        inodes.add(target[8:-1])
+    return inodes
+
+
+def engine_is_sending(started: "tool_process.Started") -> bool:
+    tables = []
+    for path in PROC_TCP_TABLES:
+        with contextlib.suppress(OSError):
+            tables.append(Path(path).read_text())
+    inodes = socket_inodes(tool_process.engine_pids(started))
+    return outside_connections(established_connections(tables), inodes) > 0
+
+
+def engine_gave_up_line(log_path: Path, api_key: str, read_from: int) -> tuple[str | None, int]:
+    """AIPerf's line saying one of its processes ended (None = not there), in the whole lines written
+    since `read_from`, and where the next check starts. Not only the end: thousands of warnings can
+    follow the line within seconds."""
+    with open(log_path, "rb") as log:
+        log.seek(read_from)
+        new = log.read()
+    whole = new[: new.rfind(b"\n") + 1]
+    for line in whole.decode("utf-8", errors="replace").splitlines():
+        if any(mark in line for mark in ENGINE_GAVE_UP_MARKS):
+            return hide_key(line.strip(), api_key), read_from + len(whole)
+    return None, read_from + len(whole)
+
+
 def tool_limit_s(config: dict) -> float | None:
     """How long a tool may take for one stage before it counts as stuck. Only fixed-time stages have
     one (the others end when their requests do), far above what they need: it must never stop a
@@ -941,24 +1073,61 @@ async def run_tool(
         process = started.process
         waiter = asyncio.create_task(process.wait())
         give_up = None if limit_s is None else time.monotonic() + limit_s
-        stuck = False
+        kills_at_start = memory_kills()
+        next_log_check = time.monotonic() + ENGINE_LOG_CHECK_S
+        stuck = out_of_memory = quiet = False
+        gave_up = None
+        log_read_to = 0
+        last_sent = next_watch = time.monotonic()
         try:
-            while not waiter.done() and not stuck:
+            while not waiter.done() and not (stuck or out_of_memory or gave_up or quiet):
                 if ctx.is_cancelled():
                     break
                 await asyncio.wait([waiter], timeout=0.5)
-                stuck = not waiter.done() and give_up is not None and time.monotonic() >= give_up
+                out_of_memory = (memory_kills() or 0) > (kills_at_start or 0)
+                clock = time.monotonic()
+                if not waiter.done() and clock >= next_log_check:
+                    gave_up, log_read_to = engine_gave_up_line(log_path, ctx.api_key, log_read_to)
+                    next_log_check = clock + ENGINE_LOG_CHECK_S
+                if not waiter.done() and clock >= next_watch:
+                    if engine_is_sending(started):
+                        last_sent = clock
+                    quiet = clock - last_sent >= ENGINE_QUIET_S
+                    next_watch = clock + ENGINE_WATCH_S
+                stuck = not waiter.done() and give_up is not None and clock >= give_up
         finally:
             await tool_process.stop_all(started)
             waiter.cancel()
+    if ctx.is_cancelled():
+        return
+    tool = Path(command[0]).name
+    if out_of_memory or (memory_kills() or 0) > (kills_at_start or 0):
+        raise RuntimeError(out_of_memory_text(tool, memory_limit_bytes()))
+    if not gave_up:  # it may have ended well after going on without a process
+        gave_up, _ = engine_gave_up_line(log_path, ctx.api_key, log_read_to)
     tail = failure_text(log_path, ctx.api_key)
-    if stuck and not ctx.is_cancelled():
+    if gave_up:
+        raise RuntimeError(
+            f"{ENGINE_LABELS.get(tool, tool)} stopped working: one of its processes ended, so the stage was stopped. "
+            f"Its words: {gave_up[:CAUSE_MAX]}. Last output: {tail}"
+        )
+    if quiet:
+        raise RuntimeError(
+            f"{ENGINE_LABELS.get(tool, tool)} sent no requests for {quiet_text(ENGINE_QUIET_S)}, so the stage was "
+            f"stopped: it stopped working, or it cannot reach the model server. Its last output: {tail}"
+        )
+    if stuck:
         raise RuntimeError(
             f"{command[0]} did not end and was stopped after {limit_s / 60:.0f} minutes, "
             f"far longer than this fixed-time level needs. Its last output: {tail}"
         )
     if process.returncode != 0 and not ctx.is_cancelled():
         raise RuntimeError(f"{command[0]} exited with code {process.returncode}: {tail}")
+
+
+def quiet_text(seconds: float) -> str:
+    amount, unit = (seconds / 60, "minute") if seconds >= 60 else (seconds, "second")
+    return f"{amount:g} {unit}{'' if amount == 1 else 's'}"
 
 
 def finish_metrics(metrics: dict, rows: list[dict]) -> dict:
@@ -1072,7 +1241,7 @@ async def run_guidellm(ctx: StageContext, concurrency: int, folder: Path) -> tup
         return {}, []
 
     # 4. Copy GuideLLM's numbers into the common format.
-    benchmark = json.loads(report_path.read_text())["benchmarks"][0]
+    benchmark = (await asyncio.to_thread(read_json, report_path))["benchmarks"][0]  # can be hundreds of MB
     m = benchmark["metrics"]
     totals = m["request_totals"]
     # Fixed time: GuideLLM cancels the requests still running when the time is up and calls
@@ -1135,6 +1304,48 @@ async def run_guidellm(ctx: StageContext, concurrency: int, folder: Path) -> tup
 def _value(metric):
     """AIPerf record metrics are either a plain number or {"value": ..., "unit": ...}."""
     return metric.get("value") if isinstance(metric, dict) else metric
+
+
+def read_json(path: Path):
+    with path.open(encoding="utf-8") as file:
+        return json.load(file)
+
+
+def aiperf_result_rows(records_path: Path) -> list[dict]:
+    """AIPerf's per-request records in the common row format: only the measured phase, not its own
+    warm-up, with start times counted from the first request."""
+    rows = []
+    if records_path.exists():
+        with records_path.open(encoding="utf-8") as records:
+            for line in records:  # one line at a time: the file can be hundreds of MB
+                record = json.loads(line)
+                if record.get("metadata", {}).get("benchmark_phase", "profiling") == "profiling":
+                    rows.append(aiperf_result_row(record))
+    first_start = min((row["offset_s"] for row in rows), default=0)
+    for row in rows:
+        row["offset_s"] = (row["offset_s"] - first_start) / 1e9
+    return rows
+
+
+def aiperf_result_row(record: dict) -> dict:
+    """One AIPerf record; offset_s is still its start in nanoseconds."""
+    values = {key: _value(metric) for key, metric in (record.get("metrics") or {}).items()}
+    error = record.get("error")
+    return {
+        **EMPTY_ROW,
+        "ok": not error,
+        "error": (error.get("message") or json.dumps(error) if isinstance(error, dict) else str(error))[:500]
+        if error
+        else "",
+        "status_code": error.get("code") if isinstance(error, dict) else None,
+        "offset_s": record.get("metadata", {}).get("request_start_ns") or 0,
+        "ttft_ms": values.get("time_to_first_token"),
+        "latency_ms": values.get("request_latency"),
+        "itl_ms": values.get("inter_token_latency"),
+        "tokens_per_s": values.get("output_token_throughput_per_user"),
+        "prompt_tokens": values.get("usage_prompt_tokens", values.get("input_sequence_length")),
+        "completion_tokens": values.get("usage_completion_tokens", values.get("output_sequence_length")),
+    }
 
 
 async def run_aiperf(ctx: StageContext, concurrency: int, folder: Path) -> tuple[dict, list[dict]]:
@@ -1223,42 +1434,12 @@ async def run_aiperf(ctx: StageContext, concurrency: int, folder: Path) -> tuple
     if ctx.is_cancelled():
         return {}, []
 
-    # 4. Per-request records (only the measured phase, not AIPerf's own warm-up).
-    rows = []
-    first_start = None
-    records_path = artifacts / "profile_export.jsonl"
-    for line in records_path.read_text().splitlines() if records_path.exists() else []:
-        record = json.loads(line)
-        meta = record.get("metadata", {})
-        if meta.get("benchmark_phase", "profiling") != "profiling":
-            continue
-        values = {key: _value(metric) for key, metric in (record.get("metrics") or {}).items()}
-        start_ns = meta.get("request_start_ns") or 0
-        first_start = start_ns if first_start is None else min(first_start, start_ns)
-        error = record.get("error")
-        itl = values.get("inter_token_latency")
-        rows.append(
-            {
-                **EMPTY_ROW,
-                "ok": not error,
-                "error": (error.get("message") or json.dumps(error) if isinstance(error, dict) else str(error))[:500]
-                if error
-                else "",
-                "status_code": error.get("code") if isinstance(error, dict) else None,
-                "offset_s": start_ns,
-                "ttft_ms": values.get("time_to_first_token"),
-                "latency_ms": values.get("request_latency"),
-                "itl_ms": itl,
-                "tokens_per_s": values.get("output_token_throughput_per_user"),
-                "prompt_tokens": values.get("usage_prompt_tokens", values.get("input_sequence_length")),
-                "completion_tokens": values.get("usage_completion_tokens", values.get("output_sequence_length")),
-            }
-        )
-    for row in rows:
-        row["offset_s"] = (row["offset_s"] - first_start) / 1e9
+    # 4. Per-request records. A big level has hundreds of MB of them: read in a worker thread, so the
+    # agent goes on answering checks and sending progress meanwhile.
+    rows = await asyncio.to_thread(aiperf_result_rows, artifacts / "profile_export.jsonl")
 
     # 5. Copy AIPerf's summary numbers into the common format.
-    report = json.loads((artifacts / "profile_export_aiperf.json").read_text())
+    report = await asyncio.to_thread(read_json, artifacts / "profile_export_aiperf.json")
 
     def avg(key, default=0.0):
         return (report.get(key) or {}).get("avg", default)
@@ -1343,7 +1524,7 @@ async def run_external_stage(engine: str, ctx: StageContext, concurrency: int) -
     """Run one stage with an external tool. Returns (common metrics, common request rows)."""
     if shutil.which(engine) is None:
         raise RuntimeError(f"The {ENGINE_LABELS[engine]} tool is not installed in this image")
-    folder = Path(tempfile.mkdtemp(prefix=f"{engine}-"))
+    folder = Path(tempfile.mkdtemp(prefix=f"{engine}-", dir=work_folder()))
     try:
         return await ADAPTERS[engine](ctx, concurrency, folder)
     finally:

@@ -126,10 +126,18 @@ _failures_lock = threading.Lock()
 
 
 def _recent(key: tuple, clock: float) -> deque[float]:
-    times = _failures.setdefault(key, deque())
+    """The failures of `key` in the window. A key without any is not kept (checks add nothing)."""
+    times = _failures.get(key, deque())
     while times and clock - times[0] > FAILURE_WINDOW_S:
         times.popleft()
     return times
+
+
+def drop_old_failures(failures: dict, clock: float, window_s: float) -> None:
+    """Forget names and addresses whose last failure is older than the window: the counters live as long
+    as the app, so every name tried would otherwise stay in memory."""
+    for key in [key for key, times in failures.items() if not times or clock - times[-1] > window_s]:
+        del failures[key]
 
 
 def _limits(username: str, address: str) -> tuple:
@@ -151,8 +159,9 @@ def _wait_minutes(username: str, address: str) -> int:
 def _remember_failure(username: str, address: str) -> None:
     clock = time.monotonic()
     with _failures_lock:
+        drop_old_failures(_failures, clock, FAILURE_WINDOW_S)
         for key, _ in _limits(username, address):
-            _recent(key, clock).append(clock)
+            _failures.setdefault(key, deque()).append(clock)
 
 
 def forget_failures() -> None:

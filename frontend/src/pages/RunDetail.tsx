@@ -1,4 +1,4 @@
-import { Fragment, ReactNode, useEffect, useState } from "react";
+import { Fragment, ReactNode, useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { api, can, downloadFile, saveTextFile } from "../api";
 import { NAME_MAX, TEXT_MAX } from "../constants";
@@ -708,6 +708,21 @@ type RunActions = {
   remove: () => void;
 };
 
+type KnownSamples = { runId?: string; samples: Sample[] };
+
+/** The run and all its server samples so far. Only the samples the page does not have yet are downloaded:
+ * a running run's page asks every 2 s. */
+async function loadRunAndSamples(id: string, known: KnownSamples): Promise<[Run, Sample[]]> {
+  if (known.runId !== id) Object.assign(known, { runId: id, samples: [] });
+  const start = known.samples.length;
+  const [run, fresh] = await Promise.all([
+    api<Run>(`/runs/${id}`),
+    api<Sample[]>(`/runs/${id}/samples?start=${start}`),
+  ]);
+  known.samples = known.samples.slice(0, start).concat(fresh); // the same result if two loads overlap
+  return [run, known.samples];
+}
+
 export function RunDetailPage({ user }: { user: User }) {
   const { id } = useParams();
   const navigate = useNavigate();
@@ -717,11 +732,8 @@ export function RunDetailPage({ user }: { user: User }) {
   const [pollMs, setPollMs] = useState(2000);
   // Results tab, kept in the address; null = the run's own default.
   const [view, chooseView] = useHashTab<View>(VIEWS, null);
-  const { data, error, reload, setError } = useLoad(
-    () => Promise.all([api<Run>(`/runs/${id}`), api<Sample[]>(`/runs/${id}/samples`)]),
-    [id],
-    pollMs,
-  );
+  const known = useRef<KnownSamples>({ samples: [] });
+  const { data, error, reload, setError } = useLoad(() => loadRunAndSamples(String(id), known.current), [id], pollMs);
   const dialog = useDialog();
   const run = data?.[0];
   const samples = data?.[1] ?? [];
@@ -1742,24 +1754,24 @@ function ServerMetrics({
               tokens): <code>.mean .p50 .p95 .p99 .count</code>. Gauges: <code>.avg .max</code>.
             </div>
             <DataTable
-              rows={serverKeys}
-              rowKey={(key) => key}
+              rows={serverKeys.map((key) => ({ key }))}
+              rowKey={(row) => row.key}
               defaultSort={{ key: "metric", desc: false }}
               storageKey="run-server-values"
               columns={[
                 {
                   key: "metric",
                   label: "Metric",
-                  value: (key) => key,
-                  render: (key) => <span className="mono">{key}</span>,
+                  value: (row) => row.key,
+                  render: (row) => <span className="mono">{row.key}</span>,
                 },
-                ...levels.map((level): Column<string> => ({
+                ...levels.map((level): Column<{ key: string }> => ({
                   key: `c${level.concurrency}`,
                   label: cacheTest ? `${level.concurrency} unique` : `c=${level.concurrency}`,
                   num: true,
-                  value: (key) => serverMean(level, key),
-                  filterText: (key) => fmt(serverMean(level, key), 4),
-                  render: (key) => fmt(serverMean(level, key), 4),
+                  value: (row) => serverMean(level, row.key),
+                  filterText: (row) => fmt(serverMean(level, row.key), 4),
+                  render: (row) => fmt(serverMean(level, row.key), 4),
                 })),
               ]}
             />

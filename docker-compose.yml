@@ -39,6 +39,8 @@ services:
       tokenridge:
         condition: service_healthy
     read_only: true
+    volumes:
+      - tokenridge-agent-work:/work # prompt files of a run, on disk so they do not use the agent's memory
     tmpfs:
       - /tmp:mode=1777
       - /home/agent:mode=1777
@@ -49,3 +51,4 @@ services:
 
 volumes:
   tokenridge-data:
+  tokenridge-agent-work:

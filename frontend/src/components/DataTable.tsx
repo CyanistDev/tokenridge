@@ -12,12 +12,19 @@ import {
 import {
   ColumnDef,
   ExpandedState,
-  getCoreRowModel,
-  getExpandedRowModel,
-  getFilteredRowModel,
-  getPaginationRowModel,
-  getSortedRowModel,
-  useReactTable,
+  RowData,
+  RowSelectionState,
+  columnFilteringFeature,
+  createExpandedRowModel,
+  createFilteredRowModel,
+  createPaginatedRowModel,
+  createSortedRowModel,
+  rowExpandingFeature,
+  rowPaginationFeature,
+  rowSelectionFeature,
+  rowSortingFeature,
+  tableFeatures,
+  useTable,
 } from "@tanstack/react-table";
 import { Modal } from "./Modal";
 import { SearchSelect } from "./SearchSelect";
@@ -470,7 +477,20 @@ export function MassDelete({
 
 // ─── The table ──────────────────────────────────────────────────────────────
 
-export function DataTable<T>({
+/** What TanStack Table does for every list; made once, so the table can reuse its rows between renders. */
+const features = tableFeatures({
+  columnFilteringFeature,
+  rowSortingFeature,
+  rowPaginationFeature,
+  rowExpandingFeature,
+  rowSelectionFeature,
+  filteredRowModel: createFilteredRowModel(),
+  sortedRowModel: createSortedRowModel(),
+  paginatedRowModel: createPaginatedRowModel(),
+  expandedRowModel: createExpandedRowModel(),
+});
+
+export function DataTable<T extends RowData>({
   rows,
   columns: allColumns,
   rowKey,
@@ -524,7 +544,7 @@ export function DataTable<T>({
   // ticking and opening of sub rows; the markup below stays ours.
   const textOf = (column: Column<T>, row: T) =>
     (column.filterText ? column.filterText(row) : String(column.value(row) ?? "")).toLowerCase();
-  const tableColumns = useMemo<ColumnDef<T>[]>(
+  const tableColumns = useMemo<ColumnDef<typeof features, T>[]>(
     () =>
       columns.map((column) => ({
         id: column.key,
@@ -535,7 +555,7 @@ export function DataTable<T>({
         },
         sortUndefined: "last",
         // Numbers as numbers; text by its numbers too ("run 9" before "run 10").
-        sortingFn: (a, b, id) => {
+        sortFn: (a, b, id) => {
           const x = a.getValue(id),
             y = b.getValue(id);
           return typeof x === "number" && typeof y === "number"
@@ -563,11 +583,12 @@ export function DataTable<T>({
         .map(([id, value]) => ({ id, value })),
     [filters],
   );
-  const rowSelection = useMemo(
-    () => Object.fromEntries([...(selection?.selected ?? [])].map((k) => [String(k), true])),
+  const rowSelection = useMemo<RowSelectionState>(
+    () => Object.fromEntries([...(selection?.selected ?? [])].map((k) => [String(k), true as const])),
     [selection?.selected],
   );
-  const table = useReactTable<T>({
+  const table = useTable({
+    features,
     data: rows,
     columns: tableColumns,
     getRowId: (row) => {
@@ -598,20 +619,14 @@ export function DataTable<T>({
     maxLeafRowFilterDepth: 0, // sub rows follow their parent through the filters
     paginateExpandedRows: false, // and do not count as rows of a page
     autoResetPageIndex: false,
-    getCoreRowModel: getCoreRowModel(),
-    getFilteredRowModel: getFilteredRowModel(),
-    getSortedRowModel: getSortedRowModel(),
-    getPaginationRowModel: getPaginationRowModel(),
-    getExpandedRowModel: getExpandedRowModel(),
   });
 
-  const allSorted = useReactTable<T>({
+  const allSorted = useTable({
+    features,
     data: rows,
     columns: tableColumns,
     getRowId: (row) => String(rowKey(row)),
     state: { sorting },
-    getCoreRowModel: getCoreRowModel(),
-    getSortedRowModel: getSortedRowModel(),
   });
 
   // Rows that pass the filters, sorted; the page shown; every row of the list.
@@ -621,7 +636,7 @@ export function DataTable<T>({
   const { pageCount, current: currentPage } = paging.view(matching.length);
   const onPage = new Set(
     table
-      .getPaginationRowModel()
+      .getPaginatedRowModel()
       .rows.filter((row) => row.depth === 0)
       .map((row) => row.original),
   );

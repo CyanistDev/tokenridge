@@ -8,6 +8,7 @@ import re
 import shutil
 import threading
 import unicodedata
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Annotated, Any, Literal
 from urllib.parse import quote, urlsplit
@@ -68,6 +69,7 @@ from .db import (
     Run,
     Schedule,
     SessionDep,
+    SessionLocal,
     Stage,
     Suite,
     SystemPrompt,
@@ -168,63 +170,68 @@ def sso_error(code: str, detail, request: Request | None = None) -> RedirectResp
 
 
 @router.get("/auth/sso/login")
-async def sso_login(request: Request, db: SessionDep):
+async def sso_login(request: Request):
     """Start SSO sign-in: send the browser to the provider's sign-in page."""
-    settings = sso.load_settings(db)
-    if not sso.is_ready(settings):
-        raise HTTPException(404, "SSO sign-in is not set up")
+    settings, client = await sso_ready_or_404()
     try:
-        client = sso.get_client(settings, db)
         return await client.authorize_redirect(request, sso.redirect_uri(settings, request))
     except Exception as exc:
-        return sso_error("unreachable", exc, request)
+        return await asyncio.to_thread(sso_error, "unreachable", exc, request)
 
 
 @router.get("/auth/sso/callback", name="sso_callback")
-async def sso_callback(request: Request, db: SessionDep):
+async def sso_callback(request: Request):
     """The provider sends the browser back here after sign-in."""
-    settings = sso.load_settings(db)
-    if not sso.is_ready(settings):
-        raise HTTPException(404, "SSO sign-in is not set up")
+    settings, client = await sso_ready_or_404()
     try:
         if request.query_params.get("error"):
             reason = request.query_params.get("error_description") or request.query_params["error"]
-            return sso_error("denied", reason[:300], request)
-        client = sso.get_client(settings, db)
+            return await asyncio.to_thread(sso_error, "denied", reason[:300], request)
         token = await client.authorize_access_token(request)
         claims = dict(token.get("userinfo") or {})
         # Some providers only put groups in the userinfo answer, not in the ID token.
         if not sso.groups_from_claims(claims, settings["groups_claim"]):
             with contextlib.suppress(Exception):
                 claims.update({k: v for k, v in (await client.userinfo(token=token)).items() if k not in claims})
-        user = sso.sign_in(db, settings, claims)
+        user = await asyncio.to_thread(sso.sign_in_new_session, settings, claims)
     except sso.UsernameTaken as exc:
-        return sso_error("name_taken", exc, request)
+        return await asyncio.to_thread(sso_error, "name_taken", exc, request)
     except Exception as exc:
-        return sso_error("failed", exc, request)
+        return await asyncio.to_thread(sso_error, "failed", exc, request)
     # "via" and "sso_sid" let Sign out also end the session at the provider.
     request.session.update(
         uid=user.id, pw=session_token(user), via="sso", sso_sid=sso.remember_id_token(token.get("id_token"))
     )
-    audit.record(user.username, "Signed in with SSO", address=client_address(request), category="sign_ins")
+    await asyncio.to_thread(
+        audit.record, user.username, "Signed in with SSO", address=client_address(request), category="sign_ins"
+    )
     return RedirectResponse("/")
 
 
+async def sso_ready_or_404() -> tuple[dict, object]:
+    ready = await asyncio.to_thread(sso.ready_client)
+    if not ready:
+        raise HTTPException(404, "SSO sign-in is not set up")
+    return ready
+
+
 @router.post("/auth/logout")
-async def logout(request: Request, db: SessionDep):
+async def logout(request: Request):
     """End the TokenRidge session. For someone who signed in with SSO, also return the provider's
     sign-out address; the browser goes there, so the SSO button does not sign straight back in."""
     via_sso, sid = request.session.get("via") == "sso", request.session.get("sso_sid")
-    user = db.get(User, request.session["uid"]) if request.session.get("uid") else None
-    if user:
-        audit.record(user.username, "Signed out", address=client_address(request), category="sign_ins")
+    await asyncio.to_thread(record_sign_out, request.session.get("uid"), client_address(request))
     request.session.clear()
-    redirect = None
-    if via_sso:
-        settings = sso.load_settings(db)
-        if sso.is_ready(settings):
-            redirect = await sso.provider_logout_url(settings, db, request, sid)
+    ready = await asyncio.to_thread(sso.ready_client) if via_sso else None
+    redirect = await sso.provider_logout_url(*ready, request, sid) if ready else None
     return {"ok": True, "redirect": redirect}
+
+
+def record_sign_out(user_id: int | None, address: str) -> None:
+    with SessionLocal() as db:
+        user = db.get(User, user_id) if user_id else None
+    if user:
+        audit.record(user.username, "Signed out", address=address, category="sign_ins")
 
 
 @router.get("/auth/me")
@@ -541,14 +548,20 @@ def put_sso_settings(body: SsoSettingsIn, request: Request, db: SessionDep, _: A
     }
 
 
+def sso_discovery() -> tuple[str, object]:
+    """The address of the provider's discovery document, and how to check its certificate."""
+    with SessionLocal() as db:
+        settings = sso.load_settings(db)
+        if not settings["issuer"]:
+            raise HTTPException(400, "Fill in the issuer URL first")
+        url = settings["issuer"].rstrip("/") + "/.well-known/openid-configuration"
+        return url, tls.verify_setting(True, list(db.scalars(select(CaCert.pem))))
+
+
 @router.post("/settings/sso/test")
-async def test_sso_settings(db: SessionDep, _: AdminUser):
+async def test_sso_settings(_: AdminUser):
     """Check that the provider's discovery document can be read with the current settings."""
-    settings = sso.load_settings(db)
-    if not settings["issuer"]:
-        raise HTTPException(400, "Fill in the issuer URL first")
-    url = settings["issuer"].rstrip("/") + "/.well-known/openid-configuration"
-    verify = tls.verify_setting(True, list(db.scalars(select(CaCert.pem))))
+    url, verify = await asyncio.to_thread(sso_discovery)
     try:
         async with httpx.AsyncClient(verify=verify, timeout=10) as client:
             response = await client.get(url)
@@ -660,12 +673,15 @@ def update_kubeconfig(kubeconfig_id: int, body: KubeconfigPatch, db: SessionDep,
 
 
 @router.post("/kubeconfigs/{kubeconfig_id}/test")
-async def test_kubeconfig(kubeconfig_id: int, db: SessionDep, _: AdminUser, agent_id: int | None = None):
+async def test_kubeconfig(kubeconfig_id: int, _: AdminUser, agent_id: int | None = None):
     """On the chosen agent: the cluster's version and what this kubeconfig may do (kubectl auth can-i --list)."""
-    item = get_or_404(db, Kubeconfig, kubeconfig_id)
-    agent = checking_agent(db, agent_id)
-    job = {"what": "kubeconfig", "kubeconfig": item.content, "ca_pems": agent_api.trusted_pems(db)}
-    return await check_on_agent(db, agent, job, seconds=45)
+
+    def prepare(db: Session) -> tuple[Agent, dict]:
+        item = get_or_404(db, Kubeconfig, kubeconfig_id)
+        job = {"what": "kubeconfig", "kubeconfig": item.content, "ca_pems": agent_api.trusted_pems(db)}
+        return checking_agent(db, agent_id), job
+
+    return await check_on_agent(prepare, seconds=45)
 
 
 @router.delete("/kubeconfigs/{kubeconfig_id}")
@@ -826,10 +842,19 @@ def delete_endpoint(endpoint_id: int, db: SessionDep, _: AdminUser):
     return {"ok": True}
 
 
-async def check_through_agent(db: Session, endpoint: Endpoint, agent_id: int | None, what: str) -> dict:
-    """An endpoint check, done by an agent (the same network path a benchmark uses)."""
-    agent = checking_agent(db, agent_id)
-    return await check_on_agent(db, agent, {**agent_api.endpoint_job(db, endpoint), "what": what})
+def endpoint_check(endpoint_of: Callable[[Session], Endpoint], agent_id: int | None, what: str):
+    """The prepare step of check_on_agent for an endpoint check, done by an agent (the same network path a
+    benchmark uses). endpoint_of(db) gives the endpoint."""
+
+    def prepare(db: Session) -> tuple[Agent, dict]:
+        endpoint = endpoint_of(db)
+        return checking_agent(db, agent_id), {**agent_api.endpoint_job(db, endpoint), "what": what}
+
+    return prepare
+
+
+def saved_endpoint(endpoint_id: int) -> Callable[[Session], Endpoint]:
+    return lambda db: get_or_404(db, Endpoint, endpoint_id)
 
 
 def checking_agent(db: Session, agent_id: int | None) -> Agent:
@@ -843,53 +868,48 @@ def checking_agent(db: Session, agent_id: int | None) -> Agent:
     return agent
 
 
-async def check_on_agent(db: Session, agent: Agent, job: dict, seconds: int = 30) -> dict:
-    agent_id, agent_name = agent.id, agent.name
-    db.close()  # the wait below can take 30 s: give the connection back to the pool first
+async def check_on_agent(prepare: Callable[[Session], tuple[Agent, dict]], seconds: int = 30) -> dict:
+    """Ask an agent for a check and wait for its answer. prepare(db) picks the agent and makes the job, in a
+    worker thread with its own database session: the wait holds no connection."""
+    agent_id, agent_name, job = await asyncio.to_thread(prepared_check, prepare)
     try:
         return await dispatcher.ask_check(agent_id, job, timeout=seconds)
     except TimeoutError:
         raise HTTPException(504, f"The agent '{agent_name}' did not answer within {seconds} seconds") from None
 
 
+def prepared_check(prepare: Callable[[Session], tuple[Agent, dict]]) -> tuple[int, str, dict]:
+    with SessionLocal() as db:
+        agent, job = prepare(db)
+        return agent.id, agent.name, job
+
+
 @router.post("/endpoints/test")
-async def test_unsaved_endpoint(
-    body: EndpointTestIn,
-    db: SessionDep,
-    _: TesterUser,
-    agent_id: int | None = None,
-):
+async def test_unsaved_endpoint(body: EndpointTestIn, _: TesterUser, agent_id: int | None = None):
     """The same three checks for values that are not saved (Add or Edit endpoint). Nothing is stored."""
-    key = body.api_key
-    if key is None and body.endpoint_id is not None:
-        saved = get_or_404(db, Endpoint, body.endpoint_id)
-        key_stays_with_its_server(saved, body)
-        key = saved.api_key
-    draft = Endpoint(**body.model_dump(exclude={"api_key", "endpoint_id"}), api_key=key or "")  # never added to db
-    return await check_through_agent(db, draft, agent_id, "test")
+
+    def draft(db: Session) -> Endpoint:
+        key = body.api_key
+        if key is None and body.endpoint_id is not None:
+            saved = get_or_404(db, Endpoint, body.endpoint_id)
+            key_stays_with_its_server(saved, body)
+            key = saved.api_key
+        return Endpoint(**body.model_dump(exclude={"api_key", "endpoint_id"}), api_key=key or "")  # never added
+
+    return await check_on_agent(endpoint_check(draft, agent_id, "test"))
 
 
 @router.post("/endpoints/{endpoint_id}/test")
-async def test_endpoint(
-    endpoint_id: int,
-    db: SessionDep,
-    _: TesterUser,
-    agent_id: int | None = None,
-):
+async def test_endpoint(endpoint_id: int, _: TesterUser, agent_id: int | None = None):
     """Three checks, on the chosen agent: 1. the API lists its models, 2. a tiny chat completion
     answers, 3. the metrics page can be read."""
-    return await check_through_agent(db, get_or_404(db, Endpoint, endpoint_id), agent_id, "test")
+    return await check_on_agent(endpoint_check(saved_endpoint(endpoint_id), agent_id, "test"))
 
 
 @router.get("/endpoints/{endpoint_id}/server-metrics")
-async def endpoint_server_metrics(
-    endpoint_id: int,
-    db: SessionDep,
-    _: TesterUser,
-    agent_id: int | None = None,
-):
+async def endpoint_server_metrics(endpoint_id: int, _: TesterUser, agent_id: int | None = None):
     """Every metric the endpoint's /metrics page offers (read by the chosen agent), so a suite can record it."""
-    answer = await check_through_agent(db, get_or_404(db, Endpoint, endpoint_id), agent_id, "server_metrics")
+    answer = await check_on_agent(endpoint_check(saved_endpoint(endpoint_id), agent_id, "server_metrics"))
     if answer.get("error"):
         raise HTTPException(502, str(answer["error"])[:300])
     return answer.get("metrics") or []
@@ -1231,18 +1251,22 @@ def checked_pictures(db: Session, prompt_images: list[list[int]]) -> None:
 
 
 @router.post("/pictures")
-async def upload_picture(request: Request, db: SessionDep, _: TesterUser):
+async def upload_picture(request: Request, _: TesterUser):
     """One picture for a prompt (the body is the file itself, JPEG, PNG or WebP). The same picture
     uploaded twice is stored once. It is kept once a prompt set uses it; an unused one is removed by
     the hourly clean-up after a day."""
     data = await limited_body(request, pictures_module.MAX_BYTES)
-    try:
-        found = await asyncio.to_thread(pictures_module.checked, data)  # reading the file is the slow part
-        picture = pictures_module.store(db, data, found)
-    except pictures_module.PictureError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    db.commit()
-    return pictures_module.picture_out(picture)
+    return await asyncio.to_thread(store_picture, data)
+
+
+def store_picture(data: bytes) -> dict:
+    with SessionLocal() as db:
+        try:
+            picture = pictures_module.store(db, data, pictures_module.checked(data))
+        except pictures_module.PictureError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        db.commit()
+        return pictures_module.picture_out(picture)
 
 
 async def limited_body(request: Request, max_bytes: int) -> bytes:
@@ -1765,9 +1789,17 @@ def list_suites(db: SessionDep, _: ReaderUser, brief: bool = False):
 
 
 def prompt_set_sizes(db: Session, ids: list[int] | None = None) -> dict[int, tuple[int, int]]:
-    """prompt set id -> (prompts, pictures), each set read once however many suites use it."""
-    query = select(PromptSet) if ids is None else select(PromptSet).where(PromptSet.id.in_(ids))
-    return {s.id: (len(s.prompts or []), sum(len(p) for p in pictures_per_prompt(s))) for s in db.scalars(query)}
+    """prompt set id -> (prompts, pictures). The database counts the prompts: their texts are not read
+    (UltraChat alone is 14 MB)."""
+    query = select(PromptSet.id, func.json_array_length(PromptSet.prompts), PromptSet.prompt_images)
+    if ids is not None:
+        query = query.where(PromptSet.id.in_(ids))
+    return {set_id: (count or 0, picture_count(images, count or 0)) for set_id, count, images in db.execute(query)}
+
+
+def picture_count(prompt_images: list | None, prompt_count: int) -> int:
+    """The pictures of a set's prompts (as pictures_per_prompt: lists past the last prompt do not count)."""
+    return sum(len(pictures or []) for pictures in (prompt_images or [])[:prompt_count])
 
 
 def brief_suite(suite: Suite, db: Session, set_sizes: dict[int, tuple[int, int]]) -> dict:
@@ -2283,6 +2315,12 @@ def list_extras(db: Session, runs: list[Run]) -> dict[int, tuple[dict, dict | No
     return extras
 
 
+def drop_unlisted_extras(listed: set[tuple[int, datetime]]) -> None:
+    """Deleted runs, and the old finish of a continued run, leave the kept extras (they live for months)."""
+    for key in [key for key in list(_finished_extras) if key not in listed]:
+        _finished_extras.pop(key, None)
+
+
 # The finished runs of the list, each as its JSON text, newest first, and what they were made from: the count of
 # finished-run changes in this process, plus their number and newest id (changes made by another process).
 _finished_part: dict = {"made_from": None, "rows": []}
@@ -2310,6 +2348,7 @@ def finished_rows(db: Session) -> list[tuple[int, bytes]]:
         extras = list_extras(db, runs)
         rows = [(run.id, list_json(run, True, extras[run.id])) for run in runs]
         _finished_part.update(made_from=made_from, rows=rows)
+        drop_unlisted_extras({(run.id, run.finished_at) for run in runs})
         return rows
 
 
@@ -2780,10 +2819,11 @@ def delete_test(run_id: int, db: SessionDep, _: AdminUser):
 
 
 @router.get("/runs/{run_id}/samples")
-def run_samples(run_id: int, db: SessionDep, _: ReaderUser):
-    """Server gauges over time, for the timeline chart."""
-    rows = db.scalars(select(MetricSample).where(MetricSample.run_id == run_id).order_by(MetricSample.t))
-    return [{"t": round(row.t, 2), **row.data} for row in rows]
+def run_samples(run_id: int, db: SessionDep, _: ReaderUser, start: Annotated[int, Query(ge=0)] = 0):
+    """Server gauges over time, for the timeline chart. start = how many the page already has: a running
+    run's page asks only for the new ones (levels are saved in time order)."""
+    query = select(MetricSample).where(MetricSample.run_id == run_id).order_by(MetricSample.t, MetricSample.id)
+    return [{"t": round(row.t, 2), **row.data} for row in db.scalars(query.offset(start))]
 
 
 @router.get("/runs/{run_id}/prompts-file")
