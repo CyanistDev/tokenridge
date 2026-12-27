@@ -89,8 +89,10 @@ ENV APP_VERSION="$APP_VERSION" \
 # home folder; runs write their prompt files to /work (a disk volume; /tmp when it is not writable).
 # pip is not needed to run: removed (bash, cat and the usual tools stay).
 # curl is for curl tasks; kubectl and helm come from the agent-tools stage.
+# tini runs first and reaps processes left behind by engines and tasks (AIPerf's helpers outlive a
+# stopped run; without it they stay as zombies until the agent restarts). -e 143: a normal stop exits 0.
 RUN apt-get update && apt-get upgrade -y --no-install-recommends \
-    && apt-get install -y --no-install-recommends curl \
+    && apt-get install -y --no-install-recommends curl tini \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -r -g 999 agent && useradd -r -u 999 -g agent -m agent \
     && mkdir /work && chown agent:agent /work \
@@ -108,6 +110,7 @@ COPY LICENSE THIRD_PARTY_NOTICES.md ./legal/
 COPY licenses ./legal/licenses
 # A number, not the name: Kubernetes' runAsNonRoot can only check a numeric user.
 USER 999:999
+ENTRYPOINT ["tini", "-e", "143", "--"]
 CMD ["python", "-m", "agent.main"]
 
 # ---- The app image (the default target) ----
@@ -127,7 +130,9 @@ ENV APP_VERSION="$APP_VERSION" \
 # MALLOC_ARENA_MAX: without it every request thread gets its own memory pool that is never given back
 # (100 people at once: 0.85 GB left in use even with no data, 0.23 GB with it, same speed).
 # Run as a normal user, not root. /data holds the SQLite file. pip is not needed to run: removed.
-RUN apt-get update && apt-get upgrade -y --no-install-recommends && rm -rf /var/lib/apt/lists/* \
+# tini reaps processes left behind by kubectl, helm and curl tasks (see the agent stage).
+RUN apt-get update && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends tini && rm -rf /var/lib/apt/lists/* \
     && python -m pip uninstall -y -q pip && rm -rf /root/.cache \
     && groupadd -r -g 999 app && useradd -r -u 999 -g app -m app \
     && mkdir /data /certs && chown app:app /data
@@ -144,4 +149,5 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3)"
 # One worker on purpose: the dispatcher's job tokens and checks live in this process.
+ENTRYPOINT ["tini", "-e", "143", "--"]
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1"]
