@@ -108,7 +108,7 @@ const EXAMPLES = [
   { label: "Thinking level", hint: "gpt-oss: low, medium or high", text: '{"reasoning_effort": "high"}' },
 ];
 
-export const MAX_ENTRIES = 8; // endpoint tasks (Compare shows up to 8 runs)
+const MAX_ENTRIES = 8; // endpoint tasks (Compare shows up to 8 runs)
 const MAX_OTHER_TASKS = 20; // pauses (at most one between two runs) and kubectl / helm / curl tasks
 const PAUSE_MINUTES_MAX = 100000; // with no longest custom task time (the API's limit)
 let nextKey = 1;
@@ -150,7 +150,7 @@ export function entriesToRows(entries: RunEntry[]): EntryRow[] {
 /** The name a task starts with when its ⚙ is opened (prefilled, editable):
  *  the endpoint's name (cut to the label length), "Pause", or the tool's name. Left as it is, it
  *  counts as no name, so the run keeps its automatic label (endpoint and kwargs). */
-export function defaultTaskName(row: EntryRow, endpoints: Endpoint[]): string {
+function defaultTaskName(row: EntryRow, endpoints: Endpoint[]): string {
   if (row.kind === "pause") return "Pause";
   if (isTool(row.kind)) return row.kind;
   return (endpoints.find((e) => e.id === row.endpointId)?.name ?? "").slice(0, LABEL_MAX);
@@ -163,7 +163,7 @@ const ownName = (row: EntryRow, endpoints: Endpoint[]) => {
 
 /** Why a pause cannot work where it is (it is then skipped), or "" when it is fine.
  *  A pause needs a run before it and a run after it, and only one pause between two runs. */
-export function pauseProblem(rows: EntryRow[], key: number): string {
+function pauseProblem(rows: EntryRow[], key: number): string {
   // Tool tasks between them do not count: they run with the run before or after the pause.
   const active = rows.filter((r) => r.enabled && !isTool(r.kind));
   const index = active.findIndex((r) => r.key === key);

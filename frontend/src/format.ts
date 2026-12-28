@@ -128,7 +128,7 @@ export function fmtDate(
 /** "AIPerf" for "NVIDIA AIPerf": the engine's name without its maker, for narrow columns. */
 export const shortEngineName = (label: string) => label.replace(/^NVIDIA /, "");
 
-/** How many prompts a suite sends: counted, or given by a brief suites list (texts left out). */
+/** How many prompts a suite or run sends: given by the server, or counted (texts typed in the window). */
 export const promptCount = (c: { prompts: string[]; prompt_count?: number }) => c.prompt_count ?? c.prompts.length;
 
 export function fmtDuration(start: string | null, end: string | null): string {
@@ -183,10 +183,12 @@ export function pauseWaitNote(
 export function systemPromptText(config: {
   api_mode: string;
   system_prompt: string;
+  system_prompt_length?: number;
   system_prompt_name?: string;
 }): string {
-  if (config.api_mode !== "chat" || !config.system_prompt) return "None";
-  const size = `${fmt(config.system_prompt.length, 0)} characters`;
+  const length = config.system_prompt_length ?? config.system_prompt.length;
+  if (config.api_mode !== "chat" || !length) return "None";
+  const size = `${fmt(length, 0)} characters`;
   return `${config.system_prompt_name || "Custom"} (${size})`;
 }
 

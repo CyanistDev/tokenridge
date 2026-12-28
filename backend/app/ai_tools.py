@@ -219,11 +219,12 @@ def config_brief(config: dict) -> dict:
     """A suite or run config without the long prompt texts."""
     config = dict(config or {})
     prompts = config.pop("prompts", None) or []
-    config["prompts"] = {
-        "count": config.pop("prompt_count", len(prompts)),  # a suite of prompt sets comes with the count only
-        "characters_all_prompts_together": sum(len(p) for p in prompts),
-        "examples": [short(p, 200) for p in prompts[:3]],
-    }
+    for key in ("prompt_ids", "system_prompt_text_id", "revision_ids"):  # ids mean nothing to the assistant
+        config.pop(key, None)
+    count = config.pop("prompt_count", len(prompts))  # suites of prompt sets and runs come with the count
+    config["prompts"] = {"count": count, "examples": [short(p, 200) for p in prompts[:3]]}
+    if count == len(prompts):  # all texts are here (a suite's own prompts)
+        config["prompts"]["characters_all_prompts_together"] = sum(len(p) for p in prompts)
     config["system_prompt"] = short(config.get("system_prompt", ""), 300)
     vllm = config.get("vllm") or {}
     if vllm.get("metrics"):
@@ -1036,7 +1037,7 @@ def describe_action(method: str, path: str) -> str:
     if thing == "run" and parts[2:] == ["cancel"]:
         return f"Cancels {target} and every other run of its test that has not finished"
     if thing == "run" and parts[2:] == ["run-again"]:
-        return f"Runs the whole test of {target} again"
+        return f"Runs the whole test of {target} again, in place: its old results are deleted"
     if thing == "run" and parts[2:] == ["test"] and method == "DELETE":
         return f"Deletes every run of the test of {target}, with all results"
     if method == "DELETE" and len(parts) > 2:  # never hide that something is deleted
@@ -1317,7 +1318,7 @@ TOOLS = [
     ),
     Tool(
         "propose_change",
-        'Propose another change, for example PATCH /runs/5 {"name": ...} or {"notes": ...}, POST /runs/5/cancel (the whole test), /runs/5/run-again, /runs/5/start, /runs/5/continue, /suites/3/clone, PATCH /schedules/2 {"enabled": false}, DELETE /runs/5 (admin only).',
+        'Propose another change, for example PATCH /runs/5 {"name": ...} or {"notes": ...}, POST /runs/5/cancel (the whole test), /runs/5/run-again, /runs/5/start, /runs/5/continue, PATCH /schedules/2 {"enabled": false}, DELETE /runs/5 (admin only).',
         obj(
             {
                 "title": {**STR, "description": "short, for example 'Rename run'"},

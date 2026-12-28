@@ -19,7 +19,19 @@ from pydantic import BaseModel, Field
 from sqlalchemy import insert, select
 from sqlalchemy.orm import Session
 
-from . import agents, audit, engines, pictures, settings_store, stats, tls, tool_access, tool_commands, vllm_metrics
+from . import (
+    agents,
+    audit,
+    engines,
+    pictures,
+    prompt_store,
+    settings_store,
+    stats,
+    tls,
+    tool_access,
+    tool_commands,
+    vllm_metrics,
+)
 from .auth import drop_old_failures
 from .db import (
     Agent,
@@ -306,7 +318,7 @@ def claim_run(agent_id: int) -> dict | None:
             "run_id": run.id,
             "job_token": dispatcher.new_job_token(run),
             "engine": engine,
-            "config": run.config,
+            "config": prompt_store.full_config(db, run.config),  # the texts themselves, as engines use them
             "model": run.model,
             **tasks_of(db, run),
         }

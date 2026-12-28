@@ -14,7 +14,7 @@ from PIL import Image, UnidentifiedImageError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .db import PromptImage, PromptSet, Run, Suite
+from .db import PromptImage, PromptSet, Revision, Run, Suite
 
 MAX_PER_PROMPT = 4
 MAX_BYTES = 10 * 1024 * 1024  # one picture
@@ -104,7 +104,7 @@ def info(db: Session, prompt_images: list | None) -> dict[int, dict]:
 
 
 def used_ids(db: Session) -> set[int]:
-    """Pictures that a prompt set, a suite or a run still uses."""
+    """Pictures that a prompt set, a revision of one (it can be copied), a suite or a run still uses."""
     used = set()
     for prompt_images in db.scalars(select(PromptSet.prompt_images)):
         used |= ids_of(prompt_images)
@@ -112,6 +112,8 @@ def used_ids(db: Session) -> set[int]:
     for table in (Suite, Run):
         for prompt_images in db.scalars(select(table.config["prompt_images"])):
             used |= ids_of(prompt_images)
+    for prompt_images in db.scalars(select(Revision.data["prompt_images"]).where(Revision.kind == "prompt_set")):
+        used |= ids_of(prompt_images)
     return used
 
 

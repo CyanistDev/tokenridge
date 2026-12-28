@@ -334,7 +334,7 @@ class Dispatcher:
         """Waiting runs without an agent (removed, or from before agents existed) fail."""
         for run in list(db.scalars(select(Run).where(Run.agent_id.is_(None), Run.status.in_(WAITING)))):
             end_pause(run, "stopped")
-            run.error = "The agent was removed" if run.agent_name else "No agent: pick one with Run again"
+            run.error = "The agent was removed" if run.agent_name else "No agent: pick one with Clone"
             run.status, run.finished_at = "failed", now()
 
 

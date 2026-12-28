@@ -19,7 +19,7 @@ from sqlalchemy import delete, select
 from starlette.concurrency import run_in_threadpool
 from starlette.routing import Match
 
-from . import settings_store, sso
+from . import prompt_store, settings_store, sso
 from .db import (
     Agent,
     AppSetting,
@@ -71,11 +71,9 @@ ROUTES: dict[tuple[str, str], tuple[str, str]] = {
     ("DELETE", "/api/agents/{agent_id}"): ("Removed agent", "agent"),
     ("POST", "/api/prompt-sets"): ("Created prompt set", "prompt set"),
     ("PUT", "/api/prompt-sets/{set_id}"): ("Edited prompt set", "prompt set"),
-    ("POST", "/api/prompt-sets/{set_id}/clone"): ("Cloned prompt set", "prompt set"),
     ("DELETE", "/api/prompt-sets/{set_id}"): ("Deleted prompt set", "prompt set"),
     ("POST", "/api/system-prompts"): ("Created system prompt", "system prompt"),
     ("PUT", "/api/system-prompts/{prompt_id}"): ("Edited system prompt", "system prompt"),
-    ("POST", "/api/system-prompts/{prompt_id}/clone"): ("Cloned system prompt", "system prompt"),
     ("DELETE", "/api/system-prompts/{prompt_id}"): ("Deleted system prompt", "system prompt"),
     ("PUT", "/api/settings/suite-defaults"): ("Changed settings: suite defaults", "settings"),
     ("PUT", "/api/settings/storage"): ("Changed settings: storage", "settings"),
@@ -85,7 +83,6 @@ ROUTES: dict[tuple[str, str], tuple[str, str]] = {
     ("PUT", "/api/settings/audit"): ("Changed settings: audit log", "settings"),
     ("POST", "/api/suites"): ("Created suite", "suite"),
     ("PUT", "/api/suites/{suite_id}"): ("Edited suite", "suite"),
-    ("POST", "/api/suites/{suite_id}/clone"): ("Cloned suite", "suite"),
     ("DELETE", "/api/suites/{suite_id}"): ("Deleted suite", "suite"),
     ("POST", "/api/runs"): ("Started run", "run"),
     ("PUT", "/api/runs/{run_id}/saved"): ("Edited saved run", "run"),
@@ -141,8 +138,6 @@ SETTINGS_KEYS = {
     "/api/settings/audit": "audit",
 }
 AUDIT_SETTINGS_ROUTE = "/api/settings/audit"
-# Changes that make a new item from an existing one: the line points to the new item.
-NEW_ITEM_ROUTES = ("/clone", "/run-again")
 # An edited saved run is replaced by new runs: the line compares the old set with the new one.
 REPLACING_ROUTES = {"/api/runs/{run_id}/saved"}
 
@@ -286,8 +281,9 @@ def _run_snapshot(db, run: Run) -> dict:
     its endpoint, label, kwargs and tasks, and the suite settings it copied (the prompt texts only counted)."""
     runs = _run_set(db, run)
     first = runs[0]
-    config = {key: value for key, value in (first.config or {}).items() if key != "prompts"}
-    config["prompt_count"] = len((first.config or {}).get("prompts") or [])
+    saved = first.config or {}
+    config = {key: value for key, value in saved.items() if key not in ("prompts", "prompt_ids", "revision_ids")}
+    config["prompt_count"] = prompt_store.count(saved)
     return _fields(
         {
             "name": first.name,
@@ -441,7 +437,7 @@ class Change:
 
     def line_after(self, user: str, answer: bytes) -> None:
         action, details = self.action, {}
-        creates = self.method == "POST" and (self.item_id is None or self.template.endswith(NEW_ITEM_ROUTES))
+        creates = self.method == "POST" and self.item_id is None
         if creates and self.kind in ITEM_TABLES:
             action, details = self._created(answer)
         elif self.template in REPLACING_ROUTES:
@@ -470,7 +466,7 @@ class Change:
         return _differences(self.before, after)
 
     def _created(self, answer: bytes) -> tuple[str, dict]:
-        """The new item (a clone's copy, the first run of a set) from the create answer."""
+        """The new item (or the first run of a set) from the create answer."""
         created = _created_item(answer)
         self.item_id = created.get("id") if isinstance(created.get("id"), int) else None
         self.name = str(created.get("name") or created.get("username") or "")

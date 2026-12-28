@@ -21,6 +21,7 @@ from sqlalchemy import (
     Table,
     Text,
     TypeDecorator,
+    UniqueConstraint,
     create_engine,
     event,
 )
@@ -64,6 +65,10 @@ if IS_SQLITE:
     @event.listens_for(engine, "connect")
     def _sqlite_pragmas(dbapi_conn, _):
         cur = dbapi_conn.cursor()
+        # Space of deleted rows can be given back to the disk (the hourly clean-up does it). Takes effect only
+        # on a new, empty file, so before journal_mode (which writes the file's header); an existing file is
+        # switched once at start-up (reclaim_space_setup).
+        cur.execute("PRAGMA auto_vacuum=INCREMENTAL")
         cur.execute("PRAGMA journal_mode=WAL")  # readers do not block the writer
         cur.execute("PRAGMA foreign_keys=ON")
         cur.close()
@@ -262,7 +267,7 @@ class PromptSet(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(120), unique=True)
     description: Mapped[str] = mapped_column(Text, default="")
-    prompts: Mapped[list] = mapped_column(JSON, default=list)  # the prompt texts, in sending order
+    prompt_ids: Mapped[list] = mapped_column(JSON, default=list)  # prompt_texts ids, in sending order (prompt_store.py)
     # Pictures per prompt: a list of picture ids (prompt_images table) for each prompt, [] = none.
     prompt_images: Mapped[list] = mapped_column(JSON, default=list)
     source: Mapped[str] = mapped_column(String(80), default="")
@@ -287,6 +292,36 @@ class PromptImage(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
 
+class PromptText(Base):
+    """A prompt text or system prompt text, stored once per content, compressed with zlib (see
+    prompt_store.py); deleted by the hourly clean-up once nothing points to it."""
+
+    __tablename__ = "prompt_texts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    sha256: Mapped[str] = mapped_column(String(64), unique=True)
+    size: Mapped[int] = mapped_column(Integer)  # characters
+    data: Mapped[bytes] = mapped_column(LargeBinary)
+
+
+class Revision(Base):
+    """One saved state of a test suite, prompt set or system prompt (revisions.py): every save that changes
+    something adds one. A run points to the revisions it used (config["revision_ids"]) and reads its prompts
+    from them. Kind "prompts": the prompts of a run from before revisions (no item)."""
+
+    __tablename__ = "revisions"
+    __table_args__ = (UniqueConstraint("kind", "item_id", "number"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16))  # suite, prompt_set, system_prompt, prompts
+    item_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    number: Mapped[int] = mapped_column(Integer)  # 1, 2, ... per item
+    name: Mapped[str] = mapped_column(String(200), default="")
+    created_by: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    prompt_ids: Mapped[list | None] = mapped_column(JSON, nullable=True)  # prompt_texts ids, in sending order
+    text_id: Mapped[int | None] = mapped_column(Integer, nullable=True)  # its system prompt text (prompt_texts id)
+    data: Mapped[dict] = mapped_column(JSON, default=dict)  # the rest: description, suite settings, pictures
+
+
 class SystemPrompt(Base):
     """A named system prompt that suites can choose (Test suites -> System prompts tab). It is sent as
     the system message before every prompt, without the random tag, so the server can cache it.
@@ -296,23 +331,9 @@ class SystemPrompt(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(120), unique=True)
     description: Mapped[str] = mapped_column(Text, default="")
-    text: Mapped[str] = mapped_column(Text, default="")
+    text_id: Mapped[int | None] = mapped_column(Integer, nullable=True)  # prompt_texts id (prompt_store.py)
     source: Mapped[str] = mapped_column(String(80), default="")
     locked: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_by: Mapped[str] = mapped_column(String(64), default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
-
-
-class Prompt(Base):
-    """Single saved prompts of older versions. At start-up each one is moved into a prompt
-    set of its own (main.move_prompts_to_sets) and the row is removed; nothing else uses it."""
-
-    __tablename__ = "prompts"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    name: Mapped[str] = mapped_column(String(120), unique=True)
-    text: Mapped[str] = mapped_column(Text)
-    description: Mapped[str] = mapped_column(Text, default="")
     created_by: Mapped[str] = mapped_column(String(64), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
@@ -646,6 +667,39 @@ def upgrade_schema() -> None:
         message = update_failed(version, head, copy, exc)
         logging.getLogger("tokenridge.db").error(message)
         raise RuntimeError(message) from exc
+    reclaim_space_setup()
+
+
+def reclaim_space_setup() -> None:
+    """SQLite keeps the space of deleted rows inside the file unless it is set to give it back. New files
+    start so (the connect pragmas); an older file is switched once, which needs one VACUUM: it rewrites the
+    file (as much free disk as the file's size, a minute or more for gigabytes). If it cannot be done now, the
+    app runs on and tries again at the next start."""
+    if not IS_SQLITE:
+        return  # PostgreSQL reuses the space by itself (autovacuum)
+    with engine.connect() as connection:
+        if connection.exec_driver_sql("PRAGMA auto_vacuum").scalar() == 2:  # 2 = INCREMENTAL
+            return
+        log.info("SQLite file: switching to give deleted space back (one VACUUM, can take a while)")
+        try:
+            connection.exec_driver_sql("PRAGMA auto_vacuum=INCREMENTAL")
+            connection.exec_driver_sql("VACUUM")
+        except Exception as exc:
+            log.warning("SQLite VACUUM not done (%s); the file keeps its free space until the next start", exc)
+
+
+def reclaim_space() -> None:
+    """Give the space of deleted rows back to the disk (SQLite; the hourly clean-up)."""
+    if not IS_SQLITE:
+        return
+    raw = engine.raw_connection()
+    try:
+        cursor = raw.cursor()
+        cursor.execute("PRAGMA incremental_vacuum")
+        cursor.fetchall()  # SQLite frees one page per row it steps through
+        raw.commit()
+    finally:
+        raw.close()
 
 
 def set_foreign_keys(connection, on: bool) -> None:

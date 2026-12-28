@@ -16,7 +16,7 @@ import { Link } from "react-router";
 import { api, can } from "../api";
 import { NAME_MAX, PICTURE_MAX_MB, PICTURE_TYPES, PICTURES_PER_PROMPT, PROMPT_MAX, TEXT_MAX } from "../constants";
 import { approxTokens, fmt, fmtDate } from "../format";
-import { Picture, PromptSet, User } from "../types";
+import { Picture, PromptSet, PromptSetDraft, User } from "../types";
 import {
   CharCount,
   Column,
@@ -27,6 +27,7 @@ import {
   Info,
   MassDelete,
   Modal,
+  RevisionsButton,
   useDialog,
   useAction,
   useLoad,
@@ -227,35 +228,50 @@ function HiddenPrompts({
 
 function PromptSetForm({
   promptSet,
+  draft,
   onClose,
   onSaved,
+  onClone,
 }: {
   promptSet: PromptSet | null;
+  /** A new set's starting values (Clone). */
+  draft?: PromptSetDraft;
   onClose: () => void;
   onSaved: () => void;
+  /** Testers and up: Clone on a revision, with the address of its draft. */
+  onClone?: (draftPath: string) => void;
 }) {
   const locked = !!promptSet?.locked;
-  const [name, setName] = useState(promptSet?.name ?? "");
-  const [description, setDescription] = useState(promptSet?.description ?? "");
-  const [prompts, setPrompts] = useState<string[]>(promptSet ? [] : [""]);
+  const cloned = !promptSet && !!draft?.prompts.length;
+  const [name, setName] = useState(draft?.name ?? promptSet?.name ?? "");
+  const [description, setDescription] = useState(draft?.description ?? promptSet?.description ?? "");
+  const [prompts, setPrompts] = useState<string[]>(promptSet ? [] : cloned ? draft.prompts : [""]);
   // Picture ids per prompt, kept in step with `prompts`; sizes of the pictures by id.
-  const [pictures, setPictures] = useState<number[][]>(promptSet ? [] : [[]]);
+  const [pictures, setPictures] = useState<number[][]>(promptSet ? [] : cloned ? draft.prompt_images : [[]]);
   const [pictureInfo, setPictureInfo] = useState<Record<number, Picture>>({});
   const [uploadingTo, setUploadingTo] = useState<number | null>(null);
   const [importing, setImporting] = useState(false);
   const [dropOver, setDropOver] = useState(false); // files dragged over the window (not over a prompt)
   const [loaded, setLoaded] = useState(!promptSet); // an existing set's prompts come from the server
   const [shown, setShown] = useState(PROMPTS_FIRST_SHOWN); // the first prompts drawn (see isDrawn)
-  const [tailStart, setTailStart] = useState(promptSet ? 0 : 1); // where the prompts added in this window start
+  // Where the prompts added in this window start.
+  const [tailStart, setTailStart] = useState(promptSet ? 0 : cloned ? draft.prompts.length : 1);
   const [problem, setProblem] = useState(""); // loading the set, or a file that cannot be added
   const action = useAction();
   const file = useRef<HTMLInputElement>(null);
   const total = prompts.reduce((sum, p) => sum + p.length, 0);
   const tooLong = prompts.some((p) => p.length > PROMPT_MAX);
 
-  // 1. An existing set: load its prompts (lists only carry a preview).
+  // 1. An existing set: load its prompts (lists only carry a preview). A clone has them: only its pictures' sizes.
   useEffect(() => {
-    if (!promptSet) return;
+    if (!promptSet) {
+      const ids = [...new Set((draft?.prompt_images ?? []).flat())];
+      if (ids.length)
+        api<Picture[]>("/pictures/info", "POST", { ids })
+          .then((found) => rememberPictures(found))
+          .catch((e) => setProblem(e.message));
+      return;
+    }
     api<PromptSet>(`/prompt-sets/${promptSet.id}`)
       .then((full) => {
         const texts = full.prompts ?? [];
@@ -400,6 +416,9 @@ function PromptSetForm({
       title={locked ? "Built-in prompt set" : promptSet ? "Edit prompt set" : "New prompt set"}
       onClose={onClose}
       wide
+      actions={
+        promptSet && <RevisionsButton path={`/prompt-sets/${promptSet.id}`} title={promptSet.name} onClone={onClone} />
+      }
     >
       <form className={"stack" + (dropOver ? " window-drop-over" : "")} onSubmit={submit} {...windowDrop}>
         <ErrorBox error={problem || action.error} />
@@ -654,7 +673,7 @@ export function libraryInfoColumns<T extends LibraryItem>(previewLabel: string):
   ];
 }
 
-export function UsedBy({ suites }: { suites: { id: number; name: string }[] }) {
+function UsedBy({ suites }: { suites: { id: number; name: string }[] }) {
   if (!suites.length) return <span className="muted">no suite</span>;
   return (
     <div className="used-by">
@@ -681,6 +700,7 @@ export function PromptSetsTab({
 }) {
   const { data, error, reload, setError } = useLoad(() => api<PromptSet[]>("/prompt-sets"), [], 0, "prompt-sets");
   const [editing, setEditing] = useState<PromptSet | null | "new">(null);
+  const [draft, setDraft] = useState<PromptSetDraft | undefined>(); // a clone, for the "new" window
   useEffect(() => {
     if (!openId || !data) return;
     const wanted = data.find((s) => s.id === openId);
@@ -707,13 +727,18 @@ export function PromptSetsTab({
       setError((e as Error).message);
     }
   }
-  async function clone(promptSet: PromptSet) {
+  /** Clone (a set or one of its revisions): the New prompt set window filled in; saved only by its Save. */
+  async function cloneFrom(draftPath: string) {
     try {
-      setEditing(await api<PromptSet>(`/prompt-sets/${promptSet.id}/clone`, "POST"));
-      reload();
+      setDraft(await api<PromptSetDraft>(draftPath));
+      setEditing("new");
     } catch (e) {
       setError((e as Error).message);
     }
+  }
+  function closeForm() {
+    setEditing(null);
+    setDraft(undefined);
   }
 
   const columns: Column<PromptSet>[] = [
@@ -756,7 +781,11 @@ export function PromptSetsTab({
             )
           )}
           {canEdit && (
-            <Button variant="outline" onClick={() => clone(s)} title="Make a copy you can edit">
+            <Button
+              variant="outline"
+              onClick={() => cloneFrom(`/prompt-sets/${s.id}/clone`)}
+              title="Opens a new prompt set with these prompts; nothing is saved until you press Save"
+            >
               Clone
             </Button>
           )}
@@ -825,11 +854,13 @@ export function PromptSetsTab({
         <PromptSetForm
           key={editing === "new" ? "new" : editing.id}
           promptSet={editing === "new" ? null : editing}
-          onClose={() => setEditing(null)}
+          draft={editing === "new" ? draft : undefined}
+          onClose={closeForm}
           onSaved={() => {
-            setEditing(null);
+            closeForm();
             reload();
           }}
+          onClone={canEdit ? cloneFrom : undefined}
         />
       )}
     </>

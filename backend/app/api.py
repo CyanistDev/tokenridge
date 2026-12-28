@@ -30,6 +30,8 @@ from . import (
     engines,
     exports,
     kubeconfigs,
+    prompt_store,
+    revisions,
     settings_store,
     sso,
     storage,
@@ -93,6 +95,8 @@ from .scheduling import (
     resolve_system_prompt,
     schedule_cron,
     schedule_entries,
+    suite_to_save,
+    suite_with_texts,
     system_prompt_source_of,
 )
 
@@ -111,6 +115,20 @@ def commit(db: Session, what: str):
         db.rollback()
         article = "An" if what[0] in "aeiou" else "A"
         raise HTTPException(409, f"{article} {what} with this name already exists") from None
+
+
+def commit_revision(db: Session, kind: str, item, by: str, what: str) -> None:
+    """Save a new or edited suite, prompt set or system prompt together with its revision (revisions.py)."""
+    commit_flush(db, what)
+    revisions.current(db, kind, item, by)
+    commit(db, what)
+
+
+def revision_or_404(db: Session, kind: str, item_id: int, number: int):
+    revision = revisions.of_item(db, kind, item_id, number)
+    if revision is None:
+        raise HTTPException(404, "Not found")
+    return revision
 
 
 def commit_flush(db: Session, what: str):
@@ -1128,17 +1146,24 @@ def library_item_out(s: PromptSet | SystemPrompt, used_by: list[dict], character
     }
 
 
-def set_out(s: PromptSet, used_by: list[dict], full: bool = False) -> dict:
+def set_out(s: PromptSet, used_by: list[dict], full: bool = False, sizes: dict[int, int] | None = None) -> dict:
     """A prompt set. Lists get the count, total size and a preview of the first prompt; the
-    prompts themselves (each up to a million characters) only come with full=True."""
-    prompts = s.prompts or []
-    out = library_item_out(s, used_by, characters=sum(len(p) for p in prompts), preview=prompts[0] if prompts else "")
-    out["count"] = len(prompts)
-    out["pictures"] = sum(len(ids or []) for ids in s.prompt_images or [])
+    prompts themselves (each up to a million characters) only come with full=True.
+    sizes: text id -> characters (prompt_store.sizes), read once for a whole list."""
+    ids = s.prompt_ids or []
+    sizes = sizes if sizes is not None else prompt_store.sizes(db_of(s), ids)
+    preview = prompt_store.text_of(db_of(s), ids[0]) if ids else ""
+    out = library_item_out(s, used_by, characters=sum(sizes.get(i, 0) for i in ids), preview=preview)
+    out["count"] = len(ids)
+    out["pictures"] = sum(len(pictures or []) for pictures in s.prompt_images or [])
     if full:
-        out["prompts"] = prompts
+        out["prompts"] = prompt_store.texts(db_of(s), ids)
         out["prompt_images"] = pictures_per_prompt(s)
     return out
+
+
+def db_of(item) -> Session:
+    return object_session(item)
 
 
 def copy_name(name: str, taken: set[str]) -> str:
@@ -1175,7 +1200,8 @@ def suites_using(db: Session) -> dict[int, list[dict]]:
 def list_prompt_sets(db: SessionDep, _: ReaderUser):
     usage = suites_using(db)
     rows = listed_order(db.scalars(select(PromptSet)).all(), newest_first)
-    return [set_out(s, usage.get(s.id, [])) for s in rows]
+    sizes = prompt_store.sizes(db, [text_id for s in rows for text_id in s.prompt_ids or []])
+    return [set_out(s, usage.get(s.id, []), sizes=sizes) for s in rows]
 
 
 @router.get("/prompt-sets/{set_id}")
@@ -1190,41 +1216,67 @@ def create_prompt_set(body: PromptSetIn, db: SessionDep, user: TesterUser):
     prompt_set = PromptSet(
         name=body.name,
         description=body.description,
-        prompts=body.prompts,
+        prompt_ids=prompt_store.store(db, body.prompts),
         prompt_images=body.prompt_images,
         created_by=user.username,
     )
     db.add(prompt_set)
-    commit(db, "prompt set")
+    commit_revision(db, "prompt_set", prompt_set, user.username, "prompt set")
     return set_out(prompt_set, [], full=True)
 
 
 @router.put("/prompt-sets/{set_id}")
-def update_prompt_set(set_id: int, body: PromptSetIn, db: SessionDep, _: TesterUser):
+def update_prompt_set(set_id: int, body: PromptSetIn, db: SessionDep, user: TesterUser):
     """Suites that use this set get the new prompts for their next runs; past runs keep theirs."""
     prompt_set = editable_set(db, set_id)
     checked_pictures(db, body.prompt_images)
-    prompt_set.name, prompt_set.description, prompt_set.prompts = body.name, body.description, body.prompts
+    prompt_set.name, prompt_set.description = body.name, body.description
+    prompt_set.prompt_ids = prompt_store.store(db, body.prompts)  # only changed prompts are new texts
     prompt_set.prompt_images = body.prompt_images
-    commit(db, "prompt set")
+    commit_revision(db, "prompt_set", prompt_set, user.username, "prompt set")
     return set_out(prompt_set, suites_using(db).get(prompt_set.id, []), full=True)
 
 
-@router.post("/prompt-sets/{set_id}/clone")
-def clone_prompt_set(set_id: int, db: SessionDep, user: TesterUser):
-    """An editable copy of any set (built-in or not): "<name> (copy)", "(copy 2)"..."""
+def prompt_set_draft(db: Session, name: str, description: str, prompt_ids: list, prompt_images: list) -> dict:
+    """Clone: a new set for the New prompt set window, saved only by its Save (POST /prompt-sets)."""
+    images = [
+        list(prompt_images[i]) if i < len(prompt_images) and prompt_images[i] else [] for i in range(len(prompt_ids))
+    ]
+    return {
+        "name": copy_name(name, set(db.scalars(select(PromptSet.name)))),
+        "description": description or "",
+        "prompts": prompt_store.texts(db, prompt_ids),
+        "prompt_images": images,
+    }
+
+
+@router.get("/prompt-sets/{set_id}/clone")
+def clone_prompt_set(set_id: int, db: SessionDep, _: TesterUser):
+    """Any set (built-in or not) as a draft named "<name> (copy)", "(copy 2)"...; nothing is saved."""
     source = get_or_404(db, PromptSet, set_id)
-    name = copy_name(source.name, set(db.scalars(select(PromptSet.name))))
-    copy = PromptSet(
-        name=name,
-        description=source.description,
-        prompts=list(source.prompts or []),
-        prompt_images=list(source.prompt_images or []),
-        created_by=user.username,
+    return prompt_set_draft(db, source.name, source.description, source.prompt_ids or [], source.prompt_images or [])
+
+
+@router.get("/prompt-sets/{set_id}/revisions")
+def prompt_set_revisions(set_id: int, db: SessionDep, _: ReaderUser):
+    """Every saved state of the set, newest first: what changed, who, when, the runs that used it."""
+    get_or_404(db, PromptSet, set_id)
+    return revisions.listing(db, "prompt_set", set_id)
+
+
+@router.get("/prompt-sets/{set_id}/revisions/{number}")
+def prompt_set_revision(set_id: int, number: int, db: SessionDep, _: ReaderUser):
+    return revisions.details(db, revision_or_404(db, "prompt_set", set_id, number))
+
+
+@router.get("/prompt-sets/{set_id}/revisions/{number}/clone")
+def clone_prompt_set_revision(set_id: int, number: int, db: SessionDep, _: TesterUser):
+    """The set as it was in this revision, as a draft; nothing is saved."""
+    revision = revision_or_404(db, "prompt_set", set_id, number)
+    data = revision.data or {}
+    return prompt_set_draft(
+        db, revision.name, data.get("description") or "", revision.prompt_ids or [], data.get("prompt_images") or []
     )
-    db.add(copy)
-    commit(db, "prompt set")
-    return set_out(copy, [], full=True)
 
 
 @router.delete("/prompt-sets/{set_id}")
@@ -1236,6 +1288,7 @@ def delete_prompt_set(set_id: int, db: SessionDep, _: AdminUser):
             409, f"Used by suite(s): {', '.join(u['name'] for u in used_by)}. Remove it from them first."
         )
     db.delete(prompt_set)
+    revisions.forget_item(db, "prompt_set", set_id)
     db.commit()
     return {"ok": True}
 
@@ -1322,9 +1375,10 @@ class SystemPromptIn(BaseModel):
 def system_prompt_out(s: SystemPrompt, used_by: list[dict], full: bool = False) -> dict:
     """A system prompt. Lists get its size and a preview; the text (up to a million characters)
     only comes with full=True."""
-    out = library_item_out(s, used_by, characters=len(s.text or ""), preview=s.text or "")
+    text = prompt_store.text_of(db_of(s), s.text_id)
+    out = library_item_out(s, used_by, characters=len(text), preview=text)
     if full:
-        out["text"] = s.text
+        out["text"] = text
     return out
 
 
@@ -1362,30 +1416,60 @@ def get_system_prompt(prompt_id: int, db: SessionDep, _: ReaderUser):
 
 @router.post("/system-prompts")
 def create_system_prompt(body: SystemPromptIn, db: SessionDep, user: TesterUser):
-    system_prompt = SystemPrompt(name=body.name, description=body.description, text=body.text, created_by=user.username)
+    system_prompt = SystemPrompt(
+        name=body.name,
+        description=body.description,
+        text_id=prompt_store.store_one(db, body.text),
+        created_by=user.username,
+    )
     db.add(system_prompt)
-    commit(db, "system prompt")
+    commit_revision(db, "system_prompt", system_prompt, user.username, "system prompt")
     return system_prompt_out(system_prompt, [], full=True)
 
 
 @router.put("/system-prompts/{prompt_id}")
-def update_system_prompt(prompt_id: int, body: SystemPromptIn, db: SessionDep, _: TesterUser):
+def update_system_prompt(prompt_id: int, body: SystemPromptIn, db: SessionDep, user: TesterUser):
     """Suites that chose it send the new text in their next runs; past runs keep theirs."""
     system_prompt = editable_system_prompt(db, prompt_id)
-    system_prompt.name, system_prompt.description, system_prompt.text = body.name, body.description, body.text
-    commit(db, "system prompt")
+    system_prompt.name, system_prompt.description = body.name, body.description
+    system_prompt.text_id = prompt_store.store_one(db, body.text)
+    commit_revision(db, "system_prompt", system_prompt, user.username, "system prompt")
     return system_prompt_out(system_prompt, suites_using_system_prompts(db).get(prompt_id, []), full=True)
 
 
-@router.post("/system-prompts/{prompt_id}/clone")
-def clone_system_prompt(prompt_id: int, db: SessionDep, user: TesterUser):
-    """An editable copy of any system prompt (built-in or not): "<name> (copy)", "(copy 2)"..."""
+def system_prompt_draft(db: Session, name: str, description: str, text_id: int | None) -> dict:
+    """Clone: a new system prompt for its New window, saved only by its Save (POST /system-prompts)."""
+    return {
+        "name": copy_name(name, set(db.scalars(select(SystemPrompt.name)))),
+        "description": description or "",
+        "text": prompt_store.text_of(db, text_id),
+    }
+
+
+@router.get("/system-prompts/{prompt_id}/clone")
+def clone_system_prompt(prompt_id: int, db: SessionDep, _: TesterUser):
+    """Any system prompt (built-in or not) as a draft named "<name> (copy)"...; nothing is saved."""
     source = get_or_404(db, SystemPrompt, prompt_id)
-    name = copy_name(source.name, set(db.scalars(select(SystemPrompt.name))))
-    copy = SystemPrompt(name=name, description=source.description, text=source.text, created_by=user.username)
-    db.add(copy)
-    commit(db, "system prompt")
-    return system_prompt_out(copy, [], full=True)
+    return system_prompt_draft(db, source.name, source.description, source.text_id)
+
+
+@router.get("/system-prompts/{prompt_id}/revisions")
+def system_prompt_revisions(prompt_id: int, db: SessionDep, _: ReaderUser):
+    """Every saved state of the system prompt, newest first: what changed, who, when, the runs that used it."""
+    get_or_404(db, SystemPrompt, prompt_id)
+    return revisions.listing(db, "system_prompt", prompt_id)
+
+
+@router.get("/system-prompts/{prompt_id}/revisions/{number}")
+def system_prompt_revision(prompt_id: int, number: int, db: SessionDep, _: ReaderUser):
+    return revisions.details(db, revision_or_404(db, "system_prompt", prompt_id, number))
+
+
+@router.get("/system-prompts/{prompt_id}/revisions/{number}/clone")
+def clone_system_prompt_revision(prompt_id: int, number: int, db: SessionDep, _: TesterUser):
+    """The system prompt as it was in this revision, as a draft; nothing is saved."""
+    revision = revision_or_404(db, "system_prompt", prompt_id, number)
+    return system_prompt_draft(db, revision.name, (revision.data or {}).get("description") or "", revision.text_id)
 
 
 @router.delete("/system-prompts/{prompt_id}")
@@ -1397,6 +1481,7 @@ def delete_system_prompt(prompt_id: int, db: SessionDep, _: AdminUser):
             409, f"Used by suite(s): {', '.join(u['name'] for u in used_by)}. Choose another one there first."
         )
     db.delete(system_prompt)
+    revisions.forget_item(db, "system_prompt", prompt_id)
     db.commit()
     return {"ok": True}
 
@@ -1428,7 +1513,7 @@ class ServerMetricsOptions(BaseModel):
 
     enabled: bool = False  # off by default
     interval_s: float = Field(1.0, ge=0.2, le=60)  # how often /metrics is read during a stage
-    metrics: list[str] = Field(default_factory=lambda: list(vllm_metrics.DEFAULT_METRICS), max_length=300)
+    metrics: list[str] = Field(default_factory=lambda: sorted(vllm_metrics.DEFAULT_METRICS), max_length=300)  # as saved
 
     @field_validator("metrics")
     @classmethod
@@ -1743,29 +1828,36 @@ def suite_out_fields(s: Suite) -> dict:
 
 
 def suite_out(s: Suite, db: Session) -> dict:
-    # Saved prompts are shown with their current text.
-    return {**suite_out_fields(s), "config": resolve_prompts(db, s.config)}
+    """One suite for its window: its own prompts and own system prompt in full. A suite of prompt sets comes
+    without the texts: the window shows the sets (a set of 5,000 prompts made 4.6 MB)."""
+    if s.config.get("prompt_source") == "saved":
+        return brief_suite(s, db, prompt_set_sizes(db, s.config.get("prompt_set_ids") or []), with_system_prompt=True)
+    return {**suite_out_fields(s), "config": prompt_store.full_config(db, resolve_prompts(db, s.config))}
 
 
-def suite_config(body_config: "SuiteConfig", db: Session) -> dict:
-    """Config to store. For prompt sets, every set must exist; so must a chosen system prompt."""
+def checked_suite_settings(body_config: "SuiteConfig", db: Session) -> dict:
+    """The settings as sent (texts as typed), after checking them: every prompt set must exist, so must a
+    chosen system prompt, and pictures need Chat completions."""
     config = body_config.model_dump()
     if config["system_prompt_source"] == "saved" and db.get(SystemPrompt, config["system_prompt_id"]) is None:
         raise HTTPException(400, f"System prompt {config['system_prompt_id']} no longer exists")
-    config = resolve_prompts(db, config)
     if config["prompt_source"] == "saved":
         found = set(db.scalars(select(PromptSet.id).where(PromptSet.id.in_(config["prompt_set_ids"]))))
         missing = [i for i in config["prompt_set_ids"] if i not in found]
         if missing:
             raise HTTPException(400, f"Prompt set(s) {missing} no longer exist")
-        config = resolve_prompts(db, config)
-    if config.get("prompt_images") and config["api_mode"] != "chat":
+    if resolve_prompts(db, {**config, "prompt_ids": []}).get("prompt_images") and config["api_mode"] != "chat":
         raise HTTPException(
             400,
             "These prompts have pictures, which only Chat completions can send. "
             "Choose Chat completions as the API, or prompt sets without pictures.",
         )
     return config
+
+
+def suite_config(body_config: "SuiteConfig", db: Session) -> dict:
+    """Settings to store (scheduling.suite_to_save: texts as ids)."""
+    return suite_to_save(db, checked_suite_settings(body_config, db))
 
 
 @router.get("/engines")
@@ -1791,7 +1883,7 @@ def list_suites(db: SessionDep, _: ReaderUser, brief: bool = False):
 def prompt_set_sizes(db: Session, ids: list[int] | None = None) -> dict[int, tuple[int, int]]:
     """prompt set id -> (prompts, pictures). The database counts the prompts: their texts are not read
     (UltraChat alone is 14 MB)."""
-    query = select(PromptSet.id, func.json_array_length(PromptSet.prompts), PromptSet.prompt_images)
+    query = select(PromptSet.id, func.json_array_length(PromptSet.prompt_ids), PromptSet.prompt_images)
     if ids is not None:
         query = query.where(PromptSet.id.in_(ids))
     return {set_id: (count or 0, picture_count(images, count or 0)) for set_id, count, images in db.execute(query)}
@@ -1802,31 +1894,34 @@ def picture_count(prompt_images: list | None, prompt_count: int) -> int:
     return sum(len(pictures or []) for pictures in (prompt_images or [])[:prompt_count])
 
 
-def brief_suite(suite: Suite, db: Session, set_sizes: dict[int, tuple[int, int]]) -> dict:
-    """A suite without its prompt texts, only counted: the same as suite_out with the texts emptied, but a
-    suite of prompt sets is counted from set_sizes instead of copying every text of its sets."""
+def brief_suite(
+    suite: Suite, db: Session, set_sizes: dict[int, tuple[int, int]], with_system_prompt: bool = False
+) -> dict:
+    """A suite without its prompt texts, only counted; a suite of prompt sets is counted from set_sizes
+    (no text is read). The system prompt only by its length, or in full with with_system_prompt (the
+    window edits a typed one)."""
     config = {k: v for k, v in resolve_system_prompt(db, suite.config).items() if k != "prompt_images"}
+    own_prompts = config.pop("prompt_ids", None) or []  # lists need no text ids
     if config.get("prompt_source") == "saved":
         # A set listed twice counts twice and a deleted set not at all, as in resolve_prompts.
         sizes = [set_sizes[i] for i in config.get("prompt_set_ids") or [] if i in set_sizes]
         prompt_count, picture_count = sum(n for n, _ in sizes), sum(p for _, p in sizes)
     else:
-        prompt_count, picture_count = len(config.get("prompts") or []), 0
-    config.update(prompts=[], prompt_count=prompt_count, prompt_images=[], picture_count=picture_count)
+        prompt_count, picture_count = len(own_prompts), 0
+    system_prompt = prompt_store.text_of(db, config.get("system_prompt_text_id")) if with_system_prompt else ""
+    config.update(
+        prompts=[],
+        prompt_count=prompt_count,
+        prompt_images=[],
+        picture_count=picture_count,
+        system_prompt=system_prompt,
+    )
     return {**suite_out_fields(suite), "config": config}
-
-
-def window_suite(suite: Suite, db: Session) -> dict:
-    """One suite for its window. A suite of prompt sets comes without the texts: the window shows the sets
-    (a set of 5,000 prompts made 4.6 MB). Own prompts come in full: the window edits them."""
-    if suite.config.get("prompt_source") == "saved":
-        return brief_suite(suite, db, prompt_set_sizes(db, suite.config.get("prompt_set_ids") or []))
-    return suite_out(suite, db)
 
 
 @router.get("/suites/{suite_id}")
 def get_suite(suite_id: int, db: SessionDep, _: ReaderUser):
-    return window_suite(get_or_404(db, Suite, suite_id), db)
+    return suite_out(get_or_404(db, Suite, suite_id), db)
 
 
 def editable_suite(db: Session, suite_id: int) -> Suite:
@@ -1839,22 +1934,18 @@ def editable_suite(db: Session, suite_id: int) -> Suite:
     return suite
 
 
-@router.post("/suites/{suite_id}/clone")
-def clone_suite(suite_id: int, db: SessionDep, user: TesterUser):
-    """An editable copy of any suite: "<name> (copy)", "(copy 2)"..., within the name limit."""
+def suite_draft(db: Session, name: str, description: str, config: dict) -> dict:
+    """Clone: a new suite for the New suite window (config as the window gets it), saved only by its Save
+    (POST /suites). The Suite is never added to the session, so nothing is written."""
+    draft = Suite(name=copy_name(name, set(db.scalars(select(Suite.name)))), description=description, config=config)
+    return {key: suite_out(draft, db)[key] for key in ("name", "description", "config")}
+
+
+@router.get("/suites/{suite_id}/clone")
+def clone_suite(suite_id: int, db: SessionDep, _: TesterUser):
+    """Any suite (built-in or not) as a draft named "<name> (copy)", "(copy 2)"...; nothing is saved."""
     source = get_or_404(db, Suite, suite_id)
-    taken = set(db.scalars(select(Suite.name)))
-    number = 1
-    while True:
-        suffix = " (copy)" if number == 1 else f" (copy {number})"
-        name = source.name[: NAME_MAX - len(suffix)].rstrip() + suffix
-        if name not in taken:
-            break
-        number += 1
-    copy = Suite(name=name, description=source.description, config=dict(source.config), created_by=user.username)
-    db.add(copy)
-    commit(db, "suite")
-    return window_suite(copy, db)  # opens in the suite window
+    return suite_draft(db, source.name, source.description or "", dict(source.config))
 
 
 @router.post("/suites")
@@ -1863,15 +1954,15 @@ def create_suite(body: SuiteIn, db: SessionDep, user: TesterUser):
         name=body.name, description=body.description, config=suite_config(body.config, db), created_by=user.username
     )
     db.add(suite)
-    commit(db, "suite")
+    commit_revision(db, "suite", suite, user.username, "suite")
     return suite_out(suite, db)
 
 
 @router.put("/suites/{suite_id}")
-def update_suite(suite_id: int, body: SuiteIn, db: SessionDep, _: TesterUser):
+def update_suite(suite_id: int, body: SuiteIn, db: SessionDep, user: TesterUser):
     suite = editable_suite(db, suite_id)
     suite.name, suite.description, suite.config = body.name, body.description, suite_config(body.config, db)
-    commit(db, "suite")
+    commit_revision(db, "suite", suite, user.username, "suite")
     return suite_out(suite, db)
 
 
@@ -1933,14 +2024,14 @@ def prompt_zip_response(
 @router.post("/suites/command-file")
 def suite_command_file(body: CommandPreviewIn, db: SessionDep, _: TesterUser):
     """The whole prompts.jsonl of one level and repetition for these settings (Show command)."""
-    config = suite_config(body.config, db)
+    config = suite_with_texts(db, checked_suite_settings(body.config, db))
     return prompt_file_response(db, config["engine"], config, body.concurrency, body.repetition)
 
 
 @router.post("/suites/command-preview")
 def suite_command_preview(body: CommandPreviewIn, db: SessionDep, _: TesterUser):
     """The exact engine command and files these suite settings give, to run by hand."""
-    config = suite_config(body.config, db)
+    config = suite_with_texts(db, checked_suite_settings(body.config, db))
     if body.endpoint_id:
         endpoint = get_or_404(db, Endpoint, body.endpoint_id)
         base_url, model, api_key = endpoint.base_url, endpoint.model or "YOUR_MODEL", endpoint.api_key
@@ -1963,6 +2054,27 @@ def suite_command_preview(body: CommandPreviewIn, db: SessionDep, _: TesterUser)
     )
 
 
+@router.get("/suites/{suite_id}/revisions")
+def suite_revisions(suite_id: int, db: SessionDep, _: ReaderUser):
+    """Every saved state of the suite, newest first: what changed, who, when, the runs that used it."""
+    get_or_404(db, Suite, suite_id)
+    return revisions.listing(db, "suite", suite_id)
+
+
+@router.get("/suites/{suite_id}/revisions/{number}")
+def suite_revision(suite_id: int, number: int, db: SessionDep, _: ReaderUser):
+    return revisions.details(db, revision_or_404(db, "suite", suite_id, number))
+
+
+@router.get("/suites/{suite_id}/revisions/{number}/clone")
+def clone_suite_revision(suite_id: int, number: int, db: SessionDep, _: TesterUser):
+    """A draft with the settings of this revision (its prompt sets and saved system prompt as they are now);
+    nothing is saved."""
+    revision = revision_or_404(db, "suite", suite_id, number)
+    description = (revision.data or {}).get("description") or ""
+    return suite_draft(db, revision.name, description, revisions.suite_config(revision))
+
+
 @router.delete("/suites/{suite_id}")
 def delete_suite(suite_id: int, db: SessionDep, _: AdminUser):
     suite = editable_suite(db, suite_id)
@@ -1977,6 +2089,7 @@ def delete_suite(suite_id: int, db: SessionDep, _: AdminUser):
             409, f"Used by planned test(s): {', '.join(waiting)}. Choose another suite there or delete them first."
         )
     db.delete(suite)
+    revisions.forget_item(db, "suite", suite_id)
     db.commit()
     return {"ok": True}
 
@@ -2183,8 +2296,9 @@ def run_out(
         "pause_when_over": pause_when_over(run),
     }
     if detail:
-        out["config"] = run.config
-        out["system_prompt_note"] = engines.system_prompt_note(run.config or {})
+        # The page shows at most 20 prompts and the start of the system prompt; Download prompts gets them all.
+        out["config"] = prompt_store.page_config(object_session(run), run.config or {})
+        out["system_prompt_note"] = engines.system_prompt_note(out["config"])
         out.update(run_tasks_out(run, sees_tasks))
         out["group"] = run_group_out(run)
         out["summary"] = {"top_errors": [], **(run.summary or {}), "by_concurrency": exports.summary_levels(run)}
@@ -2513,51 +2627,34 @@ def clone_run(run_id: int, db: SessionDep, _: TesterUser, edit: bool = False):
 
 @router.post("/runs/{run_id}/run-again")
 def run_again(run_id: int, db: SessionDep, user: TesterUser):
-    """Start the same test again (a run of a set: the whole set, with its pauses and tasks): the runs' own
-    settings and prompts (not the suite's current ones), the same endpoints, models, agent and name.
-    Returns the first new run."""
+    """Run the same test again in place (a run of a set: the whole set, with its pauses and tasks): the same
+    runs, numbers, names and their own settings and prompts (not the suite's current ones), the same endpoints,
+    models and agent. Their results are deleted first (owner, 2026-12-27; testers may, as they may start runs);
+    the page warns before. Returns the first run."""
     members = runs_of_test(db, get_or_404(db, Run, run_id))
+    if any(m.status in ("queued", "running", "paused") for m in members):
+        raise HTTPException(409, "This test is still going: cancel it before running it again")
+    if any(m.status == "saved" for m in members):
+        raise HTTPException(409, "This test was saved for later: use Run now")
     tools_allowed_or_403(db, user, [t for m in members for t in tool_access.run_tasks(m)])
-    copies = []
-    for old in members:
-        endpoint = db.get(Endpoint, old.endpoint_id) if old.endpoint_id else None
-        if not endpoint:
-            raise HTTPException(400, f"The endpoint of run #{old.id} ({old.endpoint_name}) no longer exists")
-        test_endpoint_or_400(db, endpoint.id)
-        agent = run_agent_or_400(db, old.agent_id)
-        copies.append(
-            # Same name as before (the Date created column tells them apart), within the name limit.
-            Run(
-                name=old.name[:NAME_MAX],
-                notes=old.notes,
-                suite_id=old.suite_id,
-                suite_name=old.suite_name,
-                endpoint_id=endpoint.id,
-                endpoint_name=endpoint.name,
-                endpoint_url=endpoint.base_url,
-                model=old.model,
-                config=old.config,
-                created_by=user.username,
-                variant=old.variant or "",
-                entry_fields=old.entry_fields,
-                pause_after=old.pause_after,
-                pause_minutes=old.pause_minutes if old.pause_after else None,
-                pause_name=old.pause_name or "",
-                continue_on_failure=old.continue_on_failure,
-                give_up_minutes=old.give_up_minutes,
-                tasks_before=old.tasks_before,
-                tasks_after=old.tasks_after,
-                agent_id=agent.id,
-                agent_name=agent.name,
-            )
-        )
-    for copy in copies:  # one by one, so their ids (the order they run in) follow the list
-        db.add(copy)
-        db.flush()
-        if len(copies) > 1:
-            copy.group_id = copies[0].id
+    for member in members:  # every check first, so a refused test keeps its results
+        if not member.endpoint_id or db.get(Endpoint, member.endpoint_id) is None:
+            raise HTTPException(400, f"The endpoint of run #{member.id} ({member.endpoint_name}) no longer exists")
+        test_endpoint_or_400(db, member.endpoint_id)
+        run_agent_or_400(db, member.agent_id)
+    storage.delete_results(db, [m.id for m in members])
+    for member in members:
+        endpoint, agent = db.get(Endpoint, member.endpoint_id), db.get(Agent, member.agent_id)
+        member.endpoint_name, member.endpoint_url = endpoint.name, endpoint.base_url
+        member.agent_name = agent.name
+        member.created_by, member.created_at = user.username, now()  # its tasks are checked as this user
+        member.status, member.error, member.summary, member.task_results = "queued", "", None, None
+        member.started_at = member.finished_at = member.paused_at = member.pause_ended_at = None
+        member.pause_end, member.pause_ended_by, member.job_token_hash = "", "", ""
+        if not member.pause_after:  # copied onto it when the pause before it began: not its own
+            member.pause_minutes = None
     db.commit()
-    return run_out(copies[0])
+    return run_out(members[0])
 
 
 # ------------------------------------------------------------------ planned tests
@@ -2842,7 +2939,27 @@ def run_prompts_file(
     concurrency = (
         concurrency or reproduce.get("level") or reproduce.get("concurrency") or engines.stage_levels(run.config)[0]
     )
-    return prompt_file_response(db, run.config["engine"], run.config, concurrency, repetition)
+    return prompt_file_response(
+        db, run.config["engine"], prompt_store.full_config(db, run.config), concurrency, repetition
+    )
+
+
+@router.get("/runs/{run_id}/prompts")
+def run_prompts(run_id: int, db: SessionDep, _: ReaderUser, first: bool = False):
+    """Every prompt the run sent, one {"prompt": ...} line each, in sending order (Download prompts), read and sent
+    a part at a time, never held whole. first: only the start, as a list (the run page's Prompts box when opened)."""
+    config = get_or_404(db, Run, run_id).config
+    if first:
+        return prompt_store.first_texts(db, config)
+    ids = prompt_store.prompt_ids_of(db, config)
+
+    def lines():
+        with SessionLocal() as part_db:  # the request's session closes when the route returns
+            for part in prompt_store.in_parts(ids):
+                for prompt in prompt_store.texts(part_db, part):
+                    yield json.dumps({"prompt": prompt}) + "\n"
+
+    return StreamingResponse(lines(), media_type="application/jsonl", headers=attachment(f"run-{run_id}-prompts.jsonl"))
 
 
 @router.get("/runs/{run_id}/export")
@@ -2925,7 +3042,8 @@ def compare_runs(ids: str, db: SessionDep, _: ReaderUser):
             "suite_name": r.suite_name,
             "status": r.status,
             "created_at": iso(r.created_at),
-            "config": r.config,
+            "config": {key: value for key, value in r.config.items() if key != "revision_ids"},
+            "prompts_key": prompt_store.list_key(db, r.config),
             "by_concurrency": exports.summary_levels(r),
         }
         for r in runs

@@ -1087,10 +1087,20 @@ td.best {
 /* Live "12/30" under a capped name box; red once the cap is reached. */
 /* Tick-box column of lists with mass delete. */
 .data-table .select-col {
-  width: 28px;
+  width: 32px;
   text-align: center;
-  padding-left: 8px;
-  padding-right: 0;
+  padding-left: 6px;
+  padding-right: 6px;
+  cursor: pointer;
+}
+/* Tick boxes in lists a bit bigger than the browser's 13px, easier to hit, and centred in their
+   cell (the browser's own margin is uneven). */
+.data-table .select-col input[type="checkbox"] {
+  display: block;
+  width: 16px;
+  height: 16px;
+  margin: 0 auto;
+  cursor: pointer;
 }
 /* Column widths by hand (DataTable): a handle on each header's right edge. While widths are set,
    text that no longer fits a one-line cell ends in "…" instead of running into the next column. */
@@ -1706,14 +1716,23 @@ th.min-num {
 
 /* Lists with rows inside rows (a set of runs on the Runs page). */
 .data-table .expand-col {
-  width: 2rem;
+  width: 2.5rem;
   padding-left: 6px;
   padding-right: 0;
 }
+/* The whole cell opens and closes the set (DataTable), not only the small button. */
+.data-table .expand-col.clickable-cell {
+  cursor: pointer;
+}
 .expand-btn {
-  padding: 1px 7px;
-  min-width: 1.6rem;
+  min-width: 28px;
+  min-height: 24px;
+  padding: 0 6px;
   justify-content: center;
+}
+.data-table .expand-col.clickable-cell:hover .expand-btn {
+  background: var(--surface-2);
+  border-color: var(--accent);
 }
 .data-table tr.sub-row td {
   background: var(--surface-2);

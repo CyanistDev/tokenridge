@@ -4,7 +4,7 @@ import { api } from "../api";
 import { ErrorBox, Field, Info, useAction, useLoad } from "../components";
 import { Button } from "@/components/ui/button";
 
-export type SsoSettings = {
+type SsoSettings = {
   enabled: boolean;
   issuer: string;
   client_id: string;
@@ -22,7 +22,7 @@ export type SsoSettings = {
 
 // ------------------------------------------------------------------ SSO settings
 
-export function SsoCard({ settings, onSaved }: { settings: SsoSettings; onSaved: (message: string) => void }) {
+function SsoCard({ settings, onSaved }: { settings: SsoSettings; onSaved: (message: string) => void }) {
   const [form, setForm] = useState({ ...settings, client_secret: "" });
   const action = useAction();
   const [test, setTest] = useState<{ ok: boolean; error?: string; issuer?: string; url: string } | null>(null);

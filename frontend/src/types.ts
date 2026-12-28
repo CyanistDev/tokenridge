@@ -67,15 +67,20 @@ export type SuiteConfig = {
   /** none = no system prompt; saved = system_prompt_id from the System prompts tab; custom = system_prompt. */
   system_prompt_source?: "none" | "saved" | "custom";
   system_prompt_id?: number | null;
-  /** The text sent (for saved: the chosen one's text, filled in by the server). */
+  /** The text sent (for saved: the chosen one's text, filled in by the server). Runs: its first 2,000
+   *  characters; lists of suites: empty. */
   system_prompt: string;
+  /** Saved suites and runs: the system prompt's id in the text store and its length in characters. */
+  system_prompt_text_id?: number | null;
+  system_prompt_length?: number;
   /** The saved system prompt's name, kept on runs. */
   system_prompt_name?: string;
   /** custom = prompts typed into the suite; saved = the prompt sets prompt_set_ids, in order. */
   prompt_source?: "custom" | "saved";
   prompt_set_ids?: number[];
+  /** Runs and suites of prompt sets: empty (the run page's Prompts box loads the first ones when opened). */
   prompts: string[];
-  /** Suites lists (?brief=true): the number of prompts, whose texts are left out. */
+  /** How many prompts it sends (suites of prompt sets and runs come without all their texts). */
   prompt_count?: number;
   /** Brief suite lists only: how many pictures the prompts carry. */
   picture_count?: number;
@@ -153,6 +158,9 @@ export type PromptSet = {
   used_by: { id: number; name: string }[];
 };
 
+/** Clone: a new prompt set for its New window, saved only by its Save. */
+export type PromptSetDraft = { name: string; description: string; prompts: string[]; prompt_images: number[][] };
+
 /** A saved system prompt (Test suites -> System prompts tab). */
 export type SystemPrompt = {
   id: number;
@@ -169,6 +177,9 @@ export type SystemPrompt = {
   /** Suites that chose it. */
   used_by: { id: number; name: string }[];
 };
+
+/** Clone: a new system prompt for its New window, saved only by its Save. */
+export type SystemPromptDraft = { name: string; description: string; text: string };
 
 export type Reproduce = {
   install: string;

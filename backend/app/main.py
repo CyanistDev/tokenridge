@@ -4,7 +4,6 @@ import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
-from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -18,15 +17,15 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import agent_api, ai, config, engines, vllm_metrics
+from . import agent_api, ai, config, engines, revisions, vllm_metrics
 from .agent_api import MAX_BODY_BYTES
 from .api import router
 from .audit import AuditTrail
 from .auth import ReaderUser, create_initial_admin
 from .builtin_prompts import seed_builtin_sets, seed_builtin_suites, seed_builtin_system_prompts
-from .db import SessionLocal, Suite, now, upgrade_schema
+from .db import SessionLocal, Suite, upgrade_schema
 from .dispatch import dispatcher
-from .scheduling import fill_schedule_crons, scheduler_loop
+from .scheduling import fill_schedule_crons, scheduler_loop, suite_to_save
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
@@ -135,63 +134,6 @@ def share_server_metrics_defaults() -> None:
         db.commit()
 
 
-def move_prompts_to_sets() -> int:
-    """Older versions saved single prompts; now suites use prompt sets. Once, at start-up:
-      1. each saved prompt becomes a set with that one prompt (same name, text and author);
-      2. suites that ticked prompts now tick those sets, in the same order;
-      3. the old rows are removed, so this does nothing on the next start.
-    Built-in single prompts of an unreleased test build (column "locked" set) map to the built-in
-    set of the same benchmark. Returns how many prompts were moved."""
-    from sqlalchemy import inspect, text
-
-    from .db import PromptSet, engine
-
-    columns = {c["name"] for c in inspect(engine).get_columns("prompts")}
-    with SessionLocal() as db:
-        extra = ", locked, source" if {"locked", "source"} <= columns else ""
-        rows = db.execute(
-            text(f"SELECT id, name, text, description, created_by, created_at{extra} FROM prompts ORDER BY id")
-        ).all()
-        if not rows:
-            return 0
-        sets_by_name = {s.name: s for s in db.scalars(select(PromptSet))}
-        new_id = {}
-        for row in rows:
-            if extra and row.locked:
-                if row.source in sets_by_name:
-                    new_id[row.id] = sets_by_name[row.source].id
-                continue
-            prompt_set = sets_by_name.get(row.name)
-            if prompt_set is None or prompt_set.locked:
-                name = row.name if prompt_set is None else f"{row.name} (saved prompt)"
-                # Plain SQL gives SQLite dates back as text ("2026-11-21 10:00:00.123"): turn them into datetimes.
-                created = row.created_at
-                if isinstance(created, str):
-                    created = datetime.fromisoformat(created)
-                prompt_set = PromptSet(
-                    name=name[:120],
-                    description=row.description or "",
-                    prompts=[row.text],
-                    created_by=row.created_by or "",
-                    created_at=created or now(),
-                )
-                db.add(prompt_set)
-                db.flush()
-                sets_by_name[prompt_set.name] = prompt_set
-            new_id[row.id] = prompt_set.id
-        for suite in db.scalars(select(Suite)):
-            cfg = dict(suite.config)
-            if cfg.get("prompt_ids") and not cfg.get("prompt_set_ids"):
-                ids = [new_id[i] for i in cfg["prompt_ids"] if i in new_id]
-                cfg["prompt_set_ids"] = list(dict.fromkeys(ids))  # keep order, drop repeats
-                cfg.pop("prompt_ids")
-                suite.config = cfg
-        db.execute(text("DELETE FROM prompts"))
-        db.commit()
-    logging.getLogger("tokenridge").info("moved %s saved prompt(s) into prompt sets", len(rows))
-    return len(rows)
-
-
 def encrypt_plain_secrets() -> int:
     """Secrets saved by older versions are plain text: encrypt them once. Returns how many."""
     from sqlalchemy import text
@@ -263,7 +205,6 @@ def prepare_database() -> None:
     create_initial_admin()  # only on the very first start; then the database decides
     seed_builtin_sets()  # MT-Bench and HumanEval prompt sets (locked, can be cloned)
     seed_builtin_system_prompts()  # "Helpful assistant" (locked, can be cloned)
-    move_prompts_to_sets()  # single saved prompts of older versions become 1-prompt sets
     fill_schedule_crons()  # repeating planned tests of older versions get their cron
     seed_builtin_suites()  # easy MT-Bench and HumanEval suites (locked, can be cloned)
     upgrade_suites()
@@ -271,8 +212,9 @@ def prepare_database() -> None:
     share_server_metrics_defaults()  # one server metrics setting for both load types (2026-12-06)
     with SessionLocal() as db:
         if not db.scalar(select(Suite.id).limit(1)):
-            db.add(Suite(**EXAMPLE_SUITE))
+            db.add(Suite(**{**EXAMPLE_SUITE, "config": suite_to_save(db, EXAMPLE_SUITE["config"])}))
             db.commit()
+    revisions.save_all(by="TokenRidge")  # after every start-up change above
 
 
 @asynccontextmanager

@@ -13,6 +13,7 @@ import {
   fmt,
   isCacheTest,
   levelsText,
+  promptCount,
   runTitle,
   STATUS_COLOUR,
   statusLabel,
@@ -48,6 +49,7 @@ export type CompareRun = {
   engine: string;
   created_at: string;
   config: SuiteConfig;
+  prompts_key: string; // the same for runs that sent the same prompts in the same order
   by_concurrency: Level[];
 };
 
@@ -68,7 +70,7 @@ const RESULT_SETTINGS: [string, (c: SuiteConfig) => unknown][] = [
   ["repetitions", (c) => c.repetitions],
   ["warm-up requests", (c) => c.warmup_requests],
   ["temperature", (c) => c.temperature],
-  ["system prompt", (c) => c.system_prompt],
+  ["system prompt", (c) => c.system_prompt_text_id ?? c.system_prompt],
   ["API (chat or completions)", (c) => c.api_mode],
   ["request timeout", (c) => c.request_timeout_s],
   ["tags per level", (c) => !!c.tags_per_level],
@@ -645,7 +647,7 @@ export function ComparePage() {
       "The runs used different engines. Tools measure some values differently (for example time between tokens), so compare with care.",
     differs((r) => JSON.stringify(r.config.extra_body ?? {})) &&
       "The runs sent different extra request fields (kwargs, for example thinking off and on), which is often the point of the comparison.",
-    differs((r) => JSON.stringify(r.config.prompts)) &&
+    differs((r) => r.prompts_key) &&
       "The runs sent different prompts, so their token counts and times differ for that reason too.",
     differs((r) => String(r.config.max_tokens)) && "The runs allowed different answer lengths (max output tokens).",
     differs((r) => String(!!r.config.random_order)) &&
@@ -736,7 +738,7 @@ export function ComparePage() {
                             <div className="muted small">{levelsText(run.config)}</div>
                           </td>
                           <td className="num">
-                            {run.config.prompts.length}
+                            {promptCount(run.config)}
                             <div className="muted small" title={cacheNote(run.config).title}>
                               {cacheNote(run.config).text}
                             </div>

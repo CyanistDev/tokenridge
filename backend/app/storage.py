@@ -80,6 +80,13 @@ def old_runs(db: Session, days: int, at: datetime) -> list[Run]:
     )
 
 
+def delete_results(db: Session, run_ids: list[int]) -> None:
+    """Delete what runs measured (request rows, readings, stages), keeping the runs (Run again). The caller
+    commits."""
+    for table in (RequestResult, MetricSample, Stage):
+        db.execute(delete(table).where(table.run_id.in_(run_ids)))
+
+
 def delete_runs(db: Session, run_ids: list[int]) -> int:
     """Delete runs completely: request rows, readings, stages and the run itself.
     Explicit deletes so it also works where the database does not cascade. One commit per run

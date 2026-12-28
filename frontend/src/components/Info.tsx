@@ -113,7 +113,7 @@ function HelpLine({ line }: { line: string }) {
  *  bullet list, each line's leading "Label:" in bold. A first line without a label (when the
  *  others have one, or when it ends with ":") stays a sentence above the list. A one-line text
  *  stays as written, with a leading "Label:" in bold too. */
-export function HelpText({ text }: { text: string }) {
+function HelpText({ text }: { text: string }) {
   const lines = text
     .split("\n")
     .map((l) => l.trim())

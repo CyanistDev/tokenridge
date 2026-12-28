@@ -4,9 +4,9 @@ import { useEffect, useSyncExternalStore } from "react";
 import { ApiError } from "./api";
 
 /** The page the user is on, told to the assistant. */
-export type AiPage = { title: string };
+type AiPage = { title: string };
 /** An unsaved form open on the page (suite window, New run window), told to the assistant. */
-export type AiForm = { kind: "suite" | "run"; title: string; values: unknown };
+type AiForm = { kind: "suite" | "run"; title: string; values: unknown };
 
 type AiState = { open: boolean; page: AiPage | null; form: AiForm | null; prompt: string | null };
 

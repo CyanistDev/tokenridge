@@ -3,7 +3,7 @@ import { ReactNode } from "react";
 import Select, { createFilter } from "react-select";
 
 /** One choice of a SearchSelect: its value, the text shown and searched, an optional second line. */
-export type PickOption = {
+type PickOption = {
   value: string | number;
   label: string;
   detail?: string;

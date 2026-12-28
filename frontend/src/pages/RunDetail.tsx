@@ -1,6 +1,6 @@
 import { Fragment, ReactNode, useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
-import { api, can, downloadFile, saveTextFile } from "../api";
+import { api, can, downloadFile } from "../api";
 import { NAME_MAX, TEXT_MAX } from "../constants";
 import {
   cacheNote,
@@ -13,6 +13,7 @@ import {
   mean,
   fmtDurationWords,
   pauseWaitNote,
+  promptCount,
   statusOfSet,
   StatusColour,
   STATUS_COLOUR,
@@ -99,7 +100,7 @@ function putStat(row: ChartRow, key: string, stat: StatValue, scale = 1) {
 }
 
 /** One chart row per concurrency level from the request results (measured by the engine). */
-export function chartRows(levels: Level[]): ChartRow[] {
+function chartRows(levels: Level[]): ChartRow[] {
   return levels.map((level) => {
     const row: ChartRow = { concurrency: level.concurrency };
     for (const [key, stat] of Object.entries(level.metrics)) putStat(row, key, stat);
@@ -138,6 +139,7 @@ function RepetitionsView({ run, stages }: { run: Run; stages: Stage[] }) {
     engine: run.engine_label,
     created_at: run.created_at,
     config: run.config!,
+    prompts_key: "",
     by_concurrency: stages
       .filter((s) => s.repetition === rep)
       .sort((a, b) => a.concurrency - b.concurrency)
@@ -220,6 +222,7 @@ function ColdWarmView({ run, levels, stages }: { run: Run; levels: Level[]; stag
       engine: run.engine_label,
       created_at: run.created_at,
       config: run.config!,
+      prompts_key: "",
       by_concurrency: levels
         .filter((l) => pick(l)?.repetitions)
         .map((l) => ({ concurrency: l.concurrency, ...pick(l)! })),
@@ -770,12 +773,15 @@ export function RunDetailPage({ user }: { user: User }) {
     if (notes !== null) await change(`/runs/${id}`, "PATCH", { notes });
   }
   async function runAgain() {
-    try {
-      const fresh = await api<Run>(`/runs/${id}/run-again`, "POST");
-      navigate(`/runs/${fresh.id}`);
-    } catch (e) {
-      showError(e as Error);
-    }
+    const yes = await dialog.confirm({
+      title: "Run this test again?",
+      message: isSet(run!)
+        ? `All ${run!.group!.length} runs of "${run!.name}" run again with the same settings. Their current results are deleted first. This cannot be undone.`
+        : `"${runTitle(run!)}" runs again with the same settings. Its current results are deleted first. This cannot be undone.`,
+      confirmLabel: "Delete results and run again",
+      danger: true,
+    });
+    if (yes) await change(`/runs/${id}/run-again`, "POST");
   }
   async function remove() {
     const yes = await dialog.confirm({
@@ -933,7 +939,7 @@ function RunHeader({
             <Button
               variant="outline"
               onClick={actions.runAgain}
-              title="Starts the same test again: same settings, prompts, endpoints, models, pauses and tasks."
+              title="Runs this test again with the same settings, prompts, endpoints, models, pauses and tasks. Its current results are deleted first (you are asked before). To keep them, use Clone."
             >
               Run again
             </Button>
@@ -1903,15 +1909,16 @@ const PROMPT_PREVIEW_CHARS = 10_000; // more than 20 lines need, so a huge promp
 
 /** The first lines of the run's prompts, and a download of all of them (a file that Upload files in a prompt
  * set window reads). */
-function PromptsUsed({ runId, prompts }: { runId: number; prompts: string[] }) {
+/** The Prompts box: its first prompts are loaded when "Suite settings used for this run" is opened. */
+function PromptsUsed({ runId }: { runId: number }) {
+  const { data: prompts, error } = useLoad(() => api<string[]>(`/runs/${runId}/prompts?first=true`), [runId]);
   let preview = "";
-  for (const prompt of prompts) {
+  for (const prompt of prompts ?? []) {
     preview += prompt.slice(0, PROMPT_PREVIEW_CHARS) + "\n";
     if (preview.length > PROMPT_PREVIEW_CHARS) break;
   }
   const firstLines = preview.slice(0, PROMPT_PREVIEW_CHARS).split("\n").slice(0, PROMPT_LINES).join("\n").trimEnd();
-  const download = () =>
-    saveTextFile(prompts.map((prompt) => JSON.stringify({ prompt }) + "\n").join(""), `run-${runId}-prompts.jsonl`);
+  const download = () => downloadFile(`/runs/${runId}/prompts`, `run-${runId}-prompts.jsonl`);
   return (
     <div className="stack gap-8">
       <div className="row gap-8">
@@ -1920,7 +1927,8 @@ function PromptsUsed({ runId, prompts }: { runId: number; prompts: string[] }) {
         </Button>
         <span className="muted small">Shows up to {PROMPT_LINES} lines; the download has every prompt.</span>
       </div>
-      <div className="prompt-lines">{firstLines}</div>
+      <ErrorBox error={error} />
+      {!prompts && !error ? <div className="muted">Loading…</div> : <div className="prompt-lines">{firstLines}</div>}
     </div>
   );
 }
@@ -1928,12 +1936,13 @@ function PromptsUsed({ runId, prompts }: { runId: number; prompts: string[] }) {
 /** "Suite settings used for this run": the copy of the suite the run kept. */
 function SuiteSettingsUsed({ run, serverSetup }: { run: Run; serverSetup: ServerMetricsOptions }) {
   const config = run.config!;
+  const [open, setOpen] = useState(false);
   const cacheTest = isCacheTest(config);
   const serverMetricsText = serverSetup.enabled
     ? `${serverSetup.metrics.length ? serverSetup.metrics.join(", ") : "all"} · read every ${serverSetup.interval_s}s`
     : "off";
   return (
-    <details className="card">
+    <details className="card" onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>Suite settings used for this run</summary>
       <dl className="kv mt-12">
         <dt>Endpoint / model</dt>
@@ -1990,10 +1999,8 @@ function SuiteSettingsUsed({ run, serverSetup }: { run: Run; serverSetup: Server
         <dd>{serverMetricsText}</dd>
         <dt>Extra request fields</dt>
         <dd className="mono">{JSON.stringify(config.extra_body)}</dd>
-        <dt>Prompts ({config.prompts.length})</dt>
-        <dd>
-          <PromptsUsed runId={run.id} prompts={config.prompts} />
-        </dd>
+        <dt>Prompts ({promptCount(config)})</dt>
+        <dd>{open && <PromptsUsed runId={run.id} />}</dd>
       </dl>
     </details>
   );

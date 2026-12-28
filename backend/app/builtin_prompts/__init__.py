@@ -11,7 +11,7 @@ from pathlib import Path
 
 from sqlalchemy import select
 
-from .. import pictures
+from .. import pictures, prompt_store
 from ..db import PromptSet, SessionLocal, Suite, SystemPrompt
 
 FOLDER = Path(__file__).parent
@@ -85,10 +85,6 @@ def builtin_items(file: str) -> list[dict]:
     return json.loads((FOLDER / file).read_text(encoding="utf-8"))
 
 
-def builtin_prompts(file: str) -> list[str]:
-    return [item["text"] for item in builtin_items(file)]
-
-
 def builtin_pictures(db, items: list[dict]) -> list[list[int]]:
     """The picture ids of each prompt of a built-in set (stored once, like uploaded pictures);
     [] for a set without pictures."""
@@ -113,13 +109,13 @@ def seed_builtin_sets() -> int:
         for file, (name, description) in SETS.items():
             existing = db.scalar(select(PromptSet).where(PromptSet.name == name))
             items = builtin_items(file)
-            prompts = [item["text"] for item in items]
+            prompt_ids = prompt_store.store(db, [item["text"] for item in items])
             if existing is None:
                 db.add(
                     PromptSet(
                         name=name,
                         description=description,
-                        prompts=prompts,
+                        prompt_ids=prompt_ids,
                         prompt_images=builtin_pictures(db, items),
                         source=name,
                         locked=True,
@@ -128,7 +124,7 @@ def seed_builtin_sets() -> int:
                 )
                 added += 1
             elif existing.locked:
-                existing.description, existing.prompts, existing.source = description, prompts, name
+                existing.description, existing.prompt_ids, existing.source = description, prompt_ids, name
                 existing.prompt_images = builtin_pictures(db, items)
         db.commit()
     return added
@@ -151,15 +147,21 @@ def seed_builtin_system_prompts() -> int:
     with SessionLocal() as db:
         for name, (text, description, source) in SYSTEM_PROMPTS.items():
             existing = db.scalar(select(SystemPrompt).where(SystemPrompt.name == name))
+            text_id = prompt_store.store_one(db, text)
             if existing is None:
                 db.add(
                     SystemPrompt(
-                        name=name, description=description, text=text, source=source, locked=True, created_by="built-in"
+                        name=name,
+                        description=description,
+                        text_id=text_id,
+                        source=source,
+                        locked=True,
+                        created_by="built-in",
                     )
                 )
                 added += 1
             elif existing.locked:
-                existing.text, existing.description, existing.source = text, description, source
+                existing.text_id, existing.description, existing.source = text_id, description, source
         db.commit()
     return added
 
@@ -249,7 +251,7 @@ def seed_builtin_suites() -> int:
     """Add the built-in suites that are missing and refresh existing ones (after the built-in
     prompt sets, which they use). A user suite with the same name is left alone."""
     from ..api import SuiteConfig  # here, not at the top: api imports this module's package
-    from ..scheduling import resolve_prompts
+    from ..scheduling import suite_to_save
 
     added = 0
     with SessionLocal() as db:
@@ -268,7 +270,7 @@ def seed_builtin_suites() -> int:
         # 3. Add or refresh each suite with the full config, as a suite saved in the app would have it.
         for name, description, settings in SUITES:
             config = SuiteConfig(prompt_source="saved", prompt_set_ids=set_ids, **settings).model_dump()
-            config = resolve_prompts(db, config)
+            config = suite_to_save(db, config)
             existing = db.scalar(select(Suite).where(Suite.name == name))
             if existing is None:
                 db.add(Suite(name=name, description=description, config=config, locked=True, created_by="built-in"))

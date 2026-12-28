@@ -847,9 +847,6 @@ class StageContext:
         """Requests per stage (see stage_request_count)."""
         return stage_request_count(self.config, concurrency)
 
-    def prompt_rows(self, concurrency: int) -> int:
-        return stage_prompt_rows(self.config, concurrency)
-
 
 TOOL_EXTRA_S = 600  # for a tool to start, and to work out the results of many requests
 LOG_TAIL = 1500  # characters of the tool's output shown in a stage error
@@ -1506,10 +1503,10 @@ async def preview_command(
 def system_prompt_note(config: dict, engine: str = "") -> str:
     """Which system prompt the command sends, and where it is in the command or files (Show command,
     Reproduce): sent untagged, so the server can cache it."""
-    text = config.get("system_prompt") or ""
+    length = config.get("system_prompt_length", len(config.get("system_prompt") or ""))  # saved runs: the length
     if config.get("api_mode") != "chat":
         return "None: completions requests have no system message."
-    if not text:
+    if not length:
         return "None."
     name = config.get("system_prompt_name") or "Custom"
     where = (
@@ -1517,7 +1514,7 @@ def system_prompt_note(config: dict, engine: str = "") -> str:
         if (engine or config.get("engine")) == "aiperf"
         else 'the "system_prompt" field of every line of prompts.jsonl'
     )
-    return f"{name} ({len(text):,} characters), sent untagged in {where}."
+    return f"{name} ({length:,} characters), sent untagged in {where}."
 
 
 async def run_external_stage(engine: str, ctx: StageContext, concurrency: int) -> tuple[dict, list[dict]]:

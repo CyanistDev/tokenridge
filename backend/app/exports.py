@@ -13,7 +13,7 @@ from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-from . import engines, stats, vllm_metrics
+from . import engines, prompt_store, stats, vllm_metrics
 from .db import Run, iso
 
 # Server-side metrics shown in the PDF: label, candidate flat keys, multiplier, decimals.
@@ -368,10 +368,10 @@ def _server_settings(cfg: dict) -> dict:
 
 def system_prompt_text(cfg: dict) -> str:
     """ "None", "Helpful assistant (28 characters)" or "Custom (120 characters)", as on the run page."""
-    text = cfg.get("system_prompt") or ""
-    if cfg.get("api_mode") != "chat" or not text:
+    length = prompt_store.system_prompt_length(cfg)
+    if cfg.get("api_mode") != "chat" or not length:
         return "None"
-    return f"{cfg.get('system_prompt_name') or 'Custom'} ({len(text):,} characters)"
+    return f"{cfg.get('system_prompt_name') or 'Custom'} ({length:,} characters)"
 
 
 def _server_setting_text(cfg: dict) -> str:
@@ -483,10 +483,6 @@ PAGE_LAYOUT = {
 }
 
 
-def run_pdf(run: Run) -> bytes:
-    return test_pdf([run])
-
-
 def test_pdf(runs: list[Run]) -> bytes:
     """The full report of every run of a test, each starting on a new page."""
     buffer = io.BytesIO()
@@ -533,11 +529,11 @@ def _load_text(cfg: dict, cache_test: bool) -> str:
     if cfg["load_mode"] == "duration":
         return f"{cfg['duration_seconds']} s per level"
     if cfg["load_mode"] == "prompts":
-        return f"each prompt once ({len(cfg['prompts'])} requests) per level"
+        return f"each prompt once ({prompt_store.count(cfg)} requests) per level"
     if cfg["load_mode"] == "per_stream":
-        return f"each prompt x concurrency ({len(cfg['prompts'])} x level requests) per level"
+        return f"each prompt x concurrency ({prompt_store.count(cfg)} x level requests) per level"
     if cfg.get("requests_factor") is not None:
-        return f"{cfg['requests_factor']:g} x concurrency requests per level (at least {cfg.get('requests_min') or len(cfg['prompts'])})"
+        return f"{cfg['requests_factor']:g} x concurrency requests per level (at least {cfg.get('requests_min') or prompt_store.count(cfg)})"
     return f"{cfg['requests_per_level']} requests per level"
 
 
@@ -566,7 +562,7 @@ def _what_was_tested(run: Run, cache_test: bool, small) -> list:
             str(cfg["repetitions"]) + (" (1 cold, the rest warm)" if cache_test else ""),
         ],
         ["Max tokens", str(cfg["max_tokens"]), "Temperature", str(cfg["temperature"])],
-        ["Prompts", str(len(cfg["prompts"])), "Warm-up requests", str(cfg["warmup_requests"])],
+        ["Prompts", str(prompt_store.count(cfg)), "Warm-up requests", str(cfg["warmup_requests"])],
         ["System prompt", system_prompt_text(cfg), "", ""],
     ]
     info = [[Paragraph(escape(str(cell)), small) for cell in row] for row in info]
@@ -914,7 +910,7 @@ def compare_pdf(runs: list[Run]) -> bytes:
                     + ", ".join(str(c) for c in engines.stage_levels(cfg)),
                     small,
                 ),
-                len(cfg["prompts"]),
+                prompt_store.count(cfg),
                 cfg["max_tokens"],
                 run.status,
             ]

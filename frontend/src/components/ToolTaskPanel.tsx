@@ -22,8 +22,8 @@ const HELM_VALUES_EXAMPLE = "maxNumSeqs: 64\ngpuMemoryUtilization: 0.85";
 const MANIFEST_EXAMPLE =
   'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: vllm-settings\n  namespace: llm\ndata:\n  MAX_NUM_SEQS: "64"';
 
-export const TOOL_LINE_MAX = 2000;
-export const SCRIPT_MAX = 100_000;
+const TOOL_LINE_MAX = 2000;
+const SCRIPT_MAX = 100_000;
 const NO_KUBECONFIG = 0;
 const BASH_EXAMPLE =
   'set -e\nkubectl -n llm rollout restart deployment/vllm\nkubectl -n llm rollout status deployment/vllm --timeout=10m\necho "vLLM restarted"';
@@ -43,7 +43,7 @@ export function BashWarning() {
 }
 
 /** The parts of a task row this panel edits. */
-export type ToolRowFields = {
+type ToolRowFields = {
   key: number;
   kind: ToolName;
   name: string;
@@ -55,7 +55,7 @@ export type ToolRowFields = {
   continueOnFailure?: boolean;
 };
 
-export const TOOL_PLACEHOLDER: Record<ToolName, string> = {
+const TOOL_PLACEHOLDER: Record<ToolName, string> = {
   kubectl: "rollout restart deployment/vllm -n llm",
   helm: "upgrade vllm vllm --repo https://charts.example.com/ -n llm --reuse-values --set maxNumSeqs=64",
   curl: "-X POST https://vllm.example.com/reset_prefix_cache",

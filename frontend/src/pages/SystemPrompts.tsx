@@ -3,7 +3,7 @@
 import { FormEvent, useEffect, useState } from "react";
 import { api, can } from "../api";
 import { NAME_MAX, TEXT_MAX, PROMPT_MAX } from "../constants";
-import { SystemPrompt, User } from "../types";
+import { SystemPrompt, SystemPromptDraft, User } from "../types";
 import {
   CharCount,
   Column,
@@ -14,6 +14,7 @@ import {
   Info,
   MassDelete,
   Modal,
+  RevisionsButton,
   useDialog,
   useAction,
   useLoad,
@@ -35,17 +36,23 @@ function usedByText(usedBy: { name: string }[]): string {
 
 function SystemPromptForm({
   systemPrompt,
+  draft,
   onClose,
   onSaved,
+  onClone,
 }: {
   systemPrompt: SystemPrompt | null;
+  /** A new system prompt's starting values (Clone). */
+  draft?: SystemPromptDraft;
   onClose: () => void;
   onSaved: () => void;
+  /** Testers and up: Clone on a revision, with the address of its draft. */
+  onClone?: (draftPath: string) => void;
 }) {
   const locked = !!systemPrompt?.locked;
-  const [name, setName] = useState(systemPrompt?.name ?? "");
-  const [description, setDescription] = useState(systemPrompt?.description ?? "");
-  const [text, setText] = useState("");
+  const [name, setName] = useState(draft?.name ?? systemPrompt?.name ?? "");
+  const [description, setDescription] = useState(draft?.description ?? systemPrompt?.description ?? "");
+  const [text, setText] = useState(draft?.text ?? "");
   const [loaded, setLoaded] = useState(!systemPrompt); // an existing one's text comes from the server
   const [loadError, setLoadError] = useState("");
   const action = useAction();
@@ -73,6 +80,11 @@ function SystemPromptForm({
       title={locked ? "Built-in system prompt" : systemPrompt ? "Edit system prompt" : "New system prompt"}
       onClose={onClose}
       wide
+      actions={
+        systemPrompt && (
+          <RevisionsButton path={`/system-prompts/${systemPrompt.id}`} title={systemPrompt.name} onClone={onClone} />
+        )
+      }
     >
       <form className="stack" onSubmit={submit}>
         <ErrorBox error={loadError || action.error} />
@@ -157,6 +169,7 @@ function SystemPromptForm({
 export function SystemPromptsTab({ user }: { user: User }) {
   const { data, error, reload, setError } = useLoad(() => api<SystemPrompt[]>("/system-prompts"), []);
   const [editing, setEditing] = useState<SystemPrompt | null | "new">(null);
+  const [draft, setDraft] = useState<SystemPromptDraft | undefined>(); // a clone, for the "new" window
   const dialog = useDialog();
   const canEdit = can(user, "tester");
   const [ticked, setTicked] = useState<Set<string | number>>(new Set()); // rows ticked for Delete selected
@@ -176,13 +189,18 @@ export function SystemPromptsTab({ user }: { user: User }) {
       setError((e as Error).message);
     }
   }
-  async function clone(systemPrompt: SystemPrompt) {
+  /** Clone (a system prompt or one of its revisions): the New window filled in; saved only by its Save. */
+  async function cloneFrom(draftPath: string) {
     try {
-      setEditing(await api<SystemPrompt>(`/system-prompts/${systemPrompt.id}/clone`, "POST"));
-      reload();
+      setDraft(await api<SystemPromptDraft>(draftPath));
+      setEditing("new");
     } catch (e) {
       setError((e as Error).message);
     }
+  }
+  function closeForm() {
+    setEditing(null);
+    setDraft(undefined);
   }
 
   const columns: Column<SystemPrompt>[] = [
@@ -203,7 +221,11 @@ export function SystemPromptsTab({ user }: { user: User }) {
             </Button>
           )}
           {canEdit && (
-            <Button variant="outline" onClick={() => clone(s)} title="Make a copy you can edit">
+            <Button
+              variant="outline"
+              onClick={() => cloneFrom(`/system-prompts/${s.id}/clone`)}
+              title="Opens a new system prompt with this text; nothing is saved until you press Save"
+            >
               Clone
             </Button>
           )}
@@ -272,11 +294,13 @@ export function SystemPromptsTab({ user }: { user: User }) {
         <SystemPromptForm
           key={editing === "new" ? "new" : editing.id}
           systemPrompt={editing === "new" ? null : editing}
-          onClose={() => setEditing(null)}
+          draft={editing === "new" ? draft : undefined}
+          onClose={closeForm}
           onSaved={() => {
-            setEditing(null);
+            closeForm();
             reload();
           }}
+          onClone={canEdit ? cloneFrom : undefined}
         />
       )}
     </>

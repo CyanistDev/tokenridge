@@ -1,6 +1,7 @@
 // The list table used by every list: sort, filter, pager, tick boxes, set rows (TanStack Table).
 import {
   Fragment,
+  MouseEvent as ReactMouseEvent,
   PointerEvent as ReactPointerEvent,
   ReactNode,
   RefObject,
@@ -39,6 +40,15 @@ import {
 } from "@/components/ui/dropdown-menu";
 
 // ---------------------------------------------------------------- sortable, filterable table
+
+/** A click in a cell that does not open its row; a click on the empty part of a cell holding one
+ *  tick box ticks it, so the whole cell is the target, not just the small box. */
+function stopAndTick(e: ReactMouseEvent<HTMLTableCellElement>) {
+  e.stopPropagation();
+  if (e.target !== e.currentTarget) return;
+  const boxes = e.currentTarget.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+  if (boxes.length === 1 && !boxes[0].disabled) boxes[0].click();
+}
 
 export type Column<T> = {
   key: string;
@@ -79,7 +89,7 @@ export function idColumn<T extends { id: number }>(options: Partial<Column<T>> =
 // ─── Paging ─────────────────────────────────────────────────────────────────
 
 /** Rows-per-page choices used everywhere; 0 = all rows. Paging shows only when a list has more than 15. */
-export const PAGE_SIZES = [15, 25, 50, 0];
+const PAGE_SIZES = [15, 25, 50, 0];
 
 /** Pager under a list: rows per page, "1–15 of 32", first / previous / next / last. */
 function Pager({
@@ -257,7 +267,7 @@ function ColumnPicker<T>({
 // ─── Column widths ──────────────────────────────────────────────────────────
 
 /** The narrowest a column gets while the user sets widths by hand. */
-export const MIN_COLUMN_PX = 64;
+const MIN_COLUMN_PX = 64;
 
 /** The open and tick-box columns keep their own width; only the data columns share the rest. */
 const isFixedColumn = (key: string) => key === "expand" || key === "select";
@@ -379,7 +389,7 @@ function ResizeHandle({ onStart, onReset }: { onStart: (e: ReactPointerEvent) =>
 // ─── Selection and mass delete ──────────────────────────────────────────────
 
 /** Ticked rows of a DataTable, by row key. */
-export type Selection<T> = {
+type Selection<T> = {
   selected: Set<string | number>;
   onChange: (next: Set<string | number>) => void;
   canSelect?: (row: T) => boolean;
@@ -619,6 +629,7 @@ export function DataTable<T extends RowData>({
     maxLeafRowFilterDepth: 0, // sub rows follow their parent through the filters
     paginateExpandedRows: false, // and do not count as rows of a page
     autoResetPageIndex: false,
+    autoResetExpanded: false, // lists reload every few seconds; an open set stays open
   });
 
   const allSorted = useTable({
@@ -704,7 +715,7 @@ export function DataTable<T extends RowData>({
             <tr>
               {subRows && <th className="expand-col" aria-label="Open" />}
               {selection && (
-                <th className="select-col">
+                <th className="select-col" onClick={stopAndTick}>
                   <input
                     type="checkbox"
                     checked={allTicked}
@@ -773,7 +784,7 @@ export function DataTable<T extends RowData>({
                       [column.num && "num", column.wrap && "wrap", column.className].filter(Boolean).join(" ") ||
                       undefined
                     }
-                    onClick={column.stop ? (e) => e.stopPropagation() : undefined}
+                    onClick={column.stop ? stopAndTick : undefined}
                   >
                     {column.render ? column.render(item) : (column.value(item) ?? "–")}
                   </td>
@@ -789,12 +800,18 @@ export function DataTable<T extends RowData>({
                     aria-hidden={!onPage.has(row) || undefined}
                   >
                     {subRows && (
-                      <td className="expand-col" onClick={(e) => e.stopPropagation()}>
+                      // The whole cell opens and closes the set; a click on the button reaches it too.
+                      <td
+                        className={"expand-col" + (children.length > 0 ? " clickable-cell" : "")}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (children.length > 0) tableRow.toggleExpanded();
+                        }}
+                      >
                         {children.length > 0 && (
                           <button
                             type="button"
                             className="expand-btn"
-                            onClick={() => tableRow.toggleExpanded()}
                             aria-expanded={isOpen}
                             aria-label={isOpen ? "Hide the rows inside" : `Show the ${children.length} rows inside`}
                           >
@@ -804,7 +821,7 @@ export function DataTable<T extends RowData>({
                       </td>
                     )}
                     {selection && (
-                      <td className="select-col" onClick={(e) => e.stopPropagation()}>
+                      <td className="select-col" onClick={stopAndTick}>
                         {tableRow.getCanSelect() && (
                           <input
                             type="checkbox"

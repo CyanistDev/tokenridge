@@ -37,6 +37,8 @@ def copy_sqlite(source: Path, target: Path) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(source) as reader, sqlite3.connect(target) as writer:
         reader.backup(writer)
+        # One plain file: the copy would keep the app's WAL mode, so anything opening it left -wal and -shm files.
+        writer.execute("PRAGMA journal_mode=DELETE")
     reader.close()
     writer.close()
     return target
@@ -57,7 +59,8 @@ def copy_before_update(source: Path, from_version: str, to_version: str, folder:
 def remove_old_automatic_copies(folder: Path = BACKUP_DIR) -> None:
     copies = sorted(folder.glob(AUTOMATIC_PREFIX + "*.db"), key=lambda p: p.stat().st_mtime)
     for old in copies[:-AUTOMATIC_KEPT]:
-        old.unlink()
+        for path in (old, old.with_name(old.name + "-wal"), old.with_name(old.name + "-shm")):
+            path.unlink(missing_ok=True)
 
 
 def restore(copy: Path, target: Path) -> None:

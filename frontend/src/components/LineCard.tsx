@@ -6,7 +6,7 @@ import { Info } from "./Info";
 
 export const SERIES_COLORS = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `var(--series-${n})`);
 
-export type Series = { key: string; label: string; dashed?: boolean };
+type Series = { key: string; label: string; dashed?: boolean };
 
 const CHART_HEIGHT = 210;
 

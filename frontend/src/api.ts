@@ -97,15 +97,6 @@ export const announceEndpointsChanged = () => {
   window.dispatchEvent(new Event(SHARED_LISTS_CHANGED)); // an AI card may also have added a prompt set
 };
 
-/** Save text the page already has as a file in the browser's downloads. */
-export function saveTextFile(text: string, filename: string): void {
-  const link = document.createElement("a");
-  link.href = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
-  link.download = filename;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
-}
-
 /** Credentials go to the server as an HTTP Basic auth header. */
 export function basicHeader(username: string, password: string): Record<string, string> {
   const bytes = new TextEncoder().encode(`${username}:${password}`);

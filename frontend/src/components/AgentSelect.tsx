@@ -27,7 +27,7 @@ export function AgentVersionWarning({ appVersion, agentVersion }: { appVersion: 
 }
 
 /** Agents that can take work: every one except those turned off. */
-export function usableAgents(agents: AgentName[] | null): AgentName[] {
+function usableAgents(agents: AgentName[] | null): AgentName[] {
   return (agents ?? []).filter((a) => a.status !== "off");
 }
 

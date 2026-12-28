@@ -50,7 +50,7 @@ export function CopyButton({
 }
 
 /** Text the user must replace before running a shown command (the app never shows real API keys). */
-export const API_KEY_PLACEHOLDER = "YOUR_API_KEY";
+const API_KEY_PLACEHOLDER = "YOUR_API_KEY";
 
 /** A command or file shown as code, with every YOUR_API_KEY in red so it is not missed.
  *  Only the look changes: copying still gives the plain text. */

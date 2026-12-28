@@ -13,8 +13,8 @@ from croniter import croniter
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import audit, pictures, settings_store, storage, tool_access
-from .db import Agent, Endpoint, PromptSet, Run, Schedule, SessionLocal, Suite, SystemPrompt, now
+from . import audit, pictures, prompt_store, revisions, settings_store, storage, tool_access
+from .db import Agent, Endpoint, PromptSet, Run, Schedule, SessionLocal, Suite, SystemPrompt, now, reclaim_space
 
 log = logging.getLogger("tokenridge.scheduling")
 CHECK_EVERY_SECONDS = 10
@@ -23,30 +23,35 @@ REPEATS = ("once", "hourly", "daily", "weekly", "custom")
 
 
 def resolve_prompts(db: Session, config: dict) -> dict:
-    """The texts a suite sends, as they are now, so a run keeps its own copy:
-    - prompt sets: every prompt of each set, set by set, in config["prompts"], in the order the suite
-      lists the sets, and their pictures in config["prompt_images"] (one list of picture ids per prompt;
-      left out when no prompt has one, so text-only configs stay as they were);
-    - a saved system prompt: its text in config["system_prompt"] and its name in
-      config["system_prompt_name"]; "none" sends no system prompt."""
+    """The prompts a suite sends, as they are now, as text ids (prompt_store.py), so a run keeps pointing
+    to exactly these texts. config is a suite's saved settings (texts already ids):
+    - prompt sets: the ids of every prompt of each set, set by set, in config["prompt_ids"], in the order
+      the suite lists the sets, and their pictures in config["prompt_images"] (one list of picture ids per
+      prompt; left out when no prompt has one, so text-only settings stay as they were);
+    - own prompts: the suite's own ids;
+    - config["prompt_count"]: how many;
+    - a saved system prompt: its text id in config["system_prompt_text_id"], its length and its name in
+      config["system_prompt_name"]; "none" sends no system prompt.
+    The texts themselves: prompt_store.full_config."""
     config = resolve_system_prompt(db, config)
-    if config.get("prompt_source") != "saved":
-        return {key: value for key, value in config.items() if key != "prompt_images"}  # own prompts: text only
-    ids = config.get("prompt_set_ids") or []
-    sets = {s.id: s for s in db.scalars(select(PromptSet).where(PromptSet.id.in_(ids)))}
-    chosen = [sets[i] for i in ids if i in sets]
-    texts = [text for s in chosen for text in s.prompts]
-    pictures = [picture_ids for s in chosen for picture_ids in pictures_per_prompt(s)]
     config = {key: value for key, value in config.items() if key != "prompt_images"}
+    if config.get("prompt_source") != "saved":
+        ids = list(config.get("prompt_ids") or [])  # own prompts: text only
+        return {**config, "prompt_ids": ids, "prompt_count": len(ids)}
+    wanted = config.get("prompt_set_ids") or []
+    sets = {s.id: s for s in db.scalars(select(PromptSet).where(PromptSet.id.in_(wanted)))}
+    chosen = [sets[i] for i in wanted if i in sets]
+    ids = [text_id for s in chosen for text_id in s.prompt_ids or []]
+    pictures = [picture_ids for s in chosen for picture_ids in pictures_per_prompt(s)]
     if any(pictures):
         config["prompt_images"] = pictures
-    return {**config, "prompts": texts}
+    return {**config, "prompt_ids": ids, "prompt_count": len(ids)}
 
 
 def pictures_per_prompt(prompt_set: PromptSet) -> list[list[int]]:
     """The picture ids of each prompt of a set ([] for a prompt without pictures)."""
     saved = prompt_set.prompt_images or []
-    return [list(saved[i]) if i < len(saved) and saved[i] else [] for i in range(len(prompt_set.prompts))]
+    return [list(saved[i]) if i < len(saved) and saved[i] else [] for i in range(len(prompt_set.prompt_ids or []))]
 
 
 def system_prompt_source_of(config: dict) -> str:
@@ -56,7 +61,7 @@ def system_prompt_source_of(config: dict) -> str:
     text = config.get("system_prompt")
     if text and not isinstance(text, str):
         return "custom"  # not text (an AI proposal sent an object): the field check then says what is wrong
-    return "custom" if (text or "").strip() else "none"
+    return "custom" if (text or "").strip() or config.get("system_prompt_text_id") else "none"
 
 
 def resolve_system_prompt(db: Session, config: dict) -> dict:
@@ -65,15 +70,47 @@ def resolve_system_prompt(db: Session, config: dict) -> dict:
         source = system_prompt_source_of(config)
         config = {**config, "system_prompt_source": source}
     if source == "none":
-        return {**config, "system_prompt": "", "system_prompt_name": ""}
+        return {**config, "system_prompt_text_id": None, "system_prompt_length": 0, "system_prompt_name": ""}
     if source == "saved":
         saved = db.get(SystemPrompt, config.get("system_prompt_id") or 0)
+        text_id = saved.text_id if saved else None
         return {
             **config,
-            "system_prompt": saved.text if saved else "",
+            "system_prompt_text_id": text_id,
+            "system_prompt_length": prompt_store.sizes(db, [text_id]).get(text_id, 0) if text_id else 0,
             "system_prompt_name": saved.name if saved else "",
         }
     return {**config, "system_prompt_name": ""}  # custom: the suite's own text
+
+
+def suite_to_save(db: Session, config: dict) -> dict:
+    """A suite's settings as they are saved (config as the suite window or a built-in gives it, texts as
+    typed): its own prompts and own system prompt as text ids; prompt sets and a saved system prompt only
+    by their ids, since a run takes those texts as they are when it is made. So a suite never keeps old
+    texts of a set alive."""
+    config = prompt_store.stored_config(db, config)
+    if config.get("prompt_source") == "saved":
+        config.pop("prompt_ids", None)
+        config.pop("prompt_count", None)
+    if config.get("system_prompt_source") in ("saved", "none"):
+        config.pop("system_prompt_text_id", None)
+        config.pop("system_prompt_length", None)
+    return config
+
+
+def suite_with_texts(db: Session, config: dict) -> dict:
+    """Unsaved suite settings (texts as typed) with every text the run would send filled in, for Show
+    command and its download: nothing is stored."""
+    resolved = resolve_prompts(db, {**config, "prompt_ids": []})
+    if config.get("prompt_source") == "saved":
+        prompts = prompt_store.texts(db, resolved["prompt_ids"])
+    else:
+        prompts = list(config.get("prompts") or [])
+    if resolved.get("system_prompt_source") == "custom":
+        system_prompt = config.get("system_prompt") or ""
+    else:
+        system_prompt = prompt_store.text_of(db, resolved.get("system_prompt_text_id"))
+    return {**resolved, "prompts": prompts, "prompt_count": len(prompts), "system_prompt": system_prompt}
 
 
 def merge_fields(base: dict, extra: dict) -> dict:
@@ -126,13 +163,16 @@ def make_runs(
     """Create the queued runs, one per entry of the endpoint list, in order.
     An entry is {"endpoint": Endpoint, "name": str, "fields": dict}; the same endpoint may come
     several times with different request fields. The caller commits and enqueues the runs.
-    Each run keeps a copy of the suite settings and the prompt texts as they are now.
-    Several entries form one set (group_id = id of the set's first run)."""
-    config = resolve_prompts(db, suite.config)
-    if not config["prompts"]:
+    Each run keeps a copy of the suite settings and points to the revisions of the suite, its prompt sets and its
+    system prompt as they are now (revisions.py), which hold its prompts. Several entries form one set
+    (group_id = id of the set's first run)."""
+    resolved = resolve_prompts(db, suite.config)
+    if not resolved["prompt_ids"]:
         raise ValueError(f"Suite '{suite.name}' has no prompts (its saved prompts were deleted)")
-    if config.get("prompt_images") and config.get("api_mode", "chat") != "chat":
+    if resolved.get("prompt_images") and resolved.get("api_mode", "chat") != "chat":
         raise ValueError(f"Suite '{suite.name}' sends completions requests, but its prompts now have pictures")
+    config = {key: value for key, value in resolved.items() if key != "prompt_ids"}
+    config["revision_ids"] = revisions.for_run(db, suite, username)
     several_endpoints = len({entry["endpoint"].id for entry in entries}) > 1
     runs = []
     for entry in entries:
@@ -365,9 +405,17 @@ def clean_old_details() -> None:
     audit.delete_older_than(keep_audit_days)
     with SessionLocal() as db:
         removed = pictures.remove_unused(db)
+        revisions_removed = revisions.remove_unused(db)  # before the texts, so the texts only they used go too
+        texts_removed = prompt_store.remove_unused(db)
         db.commit()
-    if removed:
-        log.info("storage clean-up: %s unused pictures removed", removed)
+    if removed or revisions_removed or texts_removed:
+        log.info(
+            "storage clean-up: %s unused pictures, %s old revisions and %s unused prompt texts removed",
+            removed,
+            revisions_removed,
+            texts_removed,
+        )
+    reclaim_space()  # the space of everything deleted above goes back to the disk (SQLite)
 
 
 async def scheduler_loop() -> None:

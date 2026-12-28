@@ -419,14 +419,23 @@ export function RunsPage({ user }: { user: User }) {
       noFilter: true,
       noSort: true,
       stop: true,
-      render: (row) => (
-        <input
-          type="checkbox"
-          checked={idsOf(row).every((id) => selected.includes(id))}
-          onChange={() => toggle(row)}
-          aria-label={`Select ${row.isChild ? row.variant : row.name}`}
-        />
-      ),
+      className: "select-col",
+      render: (row) => {
+        const ticked = idsOf(row).filter((id) => selected.includes(id)).length;
+        const all = ticked === idsOf(row).length;
+        return (
+          <input
+            type="checkbox"
+            checked={all}
+            // A set with some of its runs ticked shows a dash; a click then ticks all of them.
+            ref={(box) => {
+              if (box) box.indeterminate = ticked > 0 && !all;
+            }}
+            onChange={() => toggle(row)}
+            aria-label={`Select ${row.isChild ? row.variant : row.name}`}
+          />
+        );
+      },
     },
     idColumn<RunRow>({
       value: (row) => (row.children ? row.children[0].id : row.id),

@@ -30,6 +30,7 @@ import {
   Modal,
   NumberInput,
   PromptFileBlock,
+  RevisionsButton,
   AgentSelect,
   SearchSelect,
   Tabs,
@@ -118,7 +119,7 @@ function concurrencyDefaults(defaults?: SuiteStartDefaults): Partial<SuiteConfig
 // ─── Switches and help texts shared with Suite defaults ─────────────────────
 
 /** Plain text of the "Avoid prefix-cache hits" help (screen readers); the panel shows UniquePromptsHelp. */
-export const UNIQUE_PROMPTS_INFO =
+const UNIQUE_PROMPTS_INFO =
   "Avoid prefix-cache hits. vLLM skips reading prompt beginnings it has seen before, so repeated prompts look faster than in real use. On: every request gets a random tag such as [k3f9a2] before its prompt. Every repetition gets new tags, used for all its levels; they are not saved.";
 
 const PICTURE_COPIES_TEXT =
@@ -129,7 +130,7 @@ const PICTURE_COPIES_INFO =
   "Pictures and the cache: vLLM remembers pictures it has read, so repeated pictures look faster than in real use.\nAvoid prefix-cache hits on: every request also gets its own copy of each picture, with one pixel changed (made on the agent for each level, saved as JPEG, not kept).\nOff: the same picture files are sent every time.";
 
 /** The "Avoid prefix-cache hits" help: sections with bold headings and lines between. */
-export function UniquePromptsHelp() {
+function UniquePromptsHelp() {
   return (
     <>
       <span>
@@ -968,7 +969,7 @@ function ConfigNumber({
  * prefix-cache hits and shuffles the prompt order unless those defaults say otherwise. Older suites
  * may miss newer fields: those come from the built-in defaults.
  */
-function startingConfig(suite: Suite | null, startDefaults?: SuiteStartDefaults): SuiteConfig {
+function startingConfig(suite: Pick<Suite, "config"> | null, startDefaults?: SuiteStartDefaults): SuiteConfig {
   const defaults = concurrencyDefaults(startDefaults);
   const base: SuiteConfig = {
     ...DEFAULTS,
@@ -1043,7 +1044,14 @@ function PicturesNote({ config, sets }: { config: SuiteConfig; sets: PromptSet[]
 }
 
 /** A suite the AI assistant proposed, opened in the suite window ("Open in form"). */
-type SuiteDraft = { name: string; description: string; config: SuiteConfig; suite_id?: number | null };
+/** Starting values of the suite window: an AI proposal, or a clone (`cloned`: a whole suite's settings). */
+type SuiteDraft = {
+  name: string;
+  description: string;
+  config: SuiteConfig;
+  suite_id?: number | null;
+  cloned?: boolean;
+};
 
 function SuiteForm({
   suite,
@@ -1051,16 +1059,21 @@ function SuiteForm({
   draft,
   onClose,
   onSaved,
+  onClone,
 }: {
   suite: Suite | null;
   defaults?: SuiteStartDefaults;
   draft?: SuiteDraft;
   onClose: () => void;
   onSaved: () => void;
+  /** Testers and up: Clone on a revision, with the address of its draft. */
+  onClone?: (draftPath: string) => void;
 }) {
-  const plain = draft
-    ? startingConfig(suite ? { ...suite, config: draft.config } : null, draft.config)
-    : startingConfig(suite, defaults);
+  const plain = draft?.cloned
+    ? startingConfig(draft)
+    : draft
+      ? startingConfig(suite ? { ...suite, config: draft.config } : null, draft.config)
+      : startingConfig(suite, defaults);
   // A new suite starts in the load type of Settings -> Suite defaults (an AI draft keeps its own).
   const startsAsCache = !suite && !draft && defaults?.load_type === "kv_cache";
   const start: SuiteConfig = startsAsCache
@@ -1174,6 +1187,7 @@ function SuiteForm({
           >
             Show command
           </Button>
+          {suite && <RevisionsButton path={`/suites/${suite.id}`} title={suite.name} onClone={onClone} />}
         </>
       }
     >
@@ -2100,10 +2114,13 @@ export function SuitesPage({ user }: { user: User }) {
   }, [location.key, data]);
   useAiPage(tab === "prompts" ? "Test suites › Prompt sets tab" : "Test suites");
 
-  async function clone(suite: Suite) {
+  /** Clone (a suite or one of its revisions): the New suite window filled in; saved only by its Save. */
+  async function cloneFrom(draftPath: string) {
     try {
-      setEditing(await api<Suite>(`/suites/${suite.id}/clone`, "POST"));
-      reload();
+      const copy = await api<SuiteDraft>(draftPath);
+      setDraft({ ...copy, cloned: true });
+      setFormKey((k) => k + 1); // a fresh window, also over an open one
+      setEditing("new");
     } catch (e) {
       setError((e as Error).message);
     }
@@ -2239,7 +2256,11 @@ export function SuitesPage({ user }: { user: User }) {
             )
           )}
           {canEdit && (
-            <Button variant="outline" onClick={() => clone(s)} title="Make a copy you can edit">
+            <Button
+              variant="outline"
+              onClick={() => cloneFrom(`/suites/${s.id}/clone`)}
+              title="Opens a new suite with these settings; nothing is saved until you press Save"
+            >
               Clone
             </Button>
           )}
@@ -2333,6 +2354,7 @@ export function SuitesPage({ user }: { user: User }) {
             setDraft(undefined);
             reload();
           }}
+          onClone={canEdit ? cloneFrom : undefined}
         />
       )}
     </>
